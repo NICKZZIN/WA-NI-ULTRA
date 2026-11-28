@@ -3,6 +3,7 @@ package com.wmods.wppenhacer
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -34,6 +35,9 @@ class App : ModuleApplication() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        if (Application.getProcessName().endsWith(":soundbot")) {
+            return
+        }
         installCrashHandler()
         var sharedPreferences: SharedPreferences? = null
 

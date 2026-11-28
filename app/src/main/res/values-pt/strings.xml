@@ -709,5 +709,18 @@
     <string name="sticker_bot_terminal_title">Mini Terminal (Logs em Tempo Real)</string>
     <string name="sticker_bot_terminal_clear">Limpar</string>
     <string name="sticker_bot_terminal_copy">Copiar</string>
-    <string name="sticker_bot_commands_hint">Comandos no WhatsApp: /fig para foto, vídeo ou GIF (aceita inteiro, redondo, esticar, trecho 2-7 e legenda), /figsom para figurinha com áudio e /limites para ver os limites de vídeo e áudio.</string>
+    <string name="sticker_bot_commands_hint">Comandos no WhatsApp: /fig para foto, vídeo ou GIF (aceita inteiro, redondo, esticar, trecho 2-7 e legenda), /figsom para figurinha com som embutido e /limites para ver os limites de vídeo e áudio.</string>
+    <string name="sound_engine_card_title">🔊 Motor de Figurinhas com Som (/figsom)</string>
+    <string name="sound_engine_toggle">Ativar Figurinhas com Som (Subprocesso em 2º plano)</string>
+    <string name="sound_engine_toggle_sum">Roda o motor Baileys embutido para enviar figurinhas com som 100% nativas do WhatsApp (/figsom). Desative quando quiser cortar o gasto extra de bateria para 0% mantendo o /fig ativo.</string>
+    <string name="sound_engine_status_off">⚪ Desligado (0% bateria extra · /fig continua ativo)</string>
+    <string name="sound_engine_status_starting">🟡 Iniciando motor de som…</string>
+    <string name="sound_engine_status_waiting">🟡 Aguardando conexão — gere o código de 8 dígitos abaixo (só 1 vez)</string>
+    <string name="sound_engine_status_connecting">🟡 Reconectando sessão salva…</string>
+    <string name="sound_engine_status_connected">🟢 Conectado (+%1$s) — Pronto para /figsom 🔊</string>
+    <string name="sound_engine_pair_desc">Conexão única: digite seu número com DDI+DDD (ex: 5511999999999), toque em Gerar Código, depois toque na notificação do WhatsApp (ou WhatsApp › Aparelhos conectados › Conectar com número de telefone) e cole o código de 8 dígitos.</string>
+    <string name="sound_engine_btn_pair">Gerar Código de Pareamento (8 dígitos)</string>
+    <string name="sound_engine_btn_copy_code">Copiar Código</string>
+    <string name="sound_engine_btn_logout">Desconectar / Limpar Sessão</string>
+    <string name="sound_engine_code_label">Digite este código no WhatsApp › Aparelhos conectados:</string>
 </resources>

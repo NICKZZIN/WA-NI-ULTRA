@@ -718,5 +718,18 @@
     <string name="sticker_bot_terminal_title">Mini Console (Live Bot Logs)</string>
     <string name="sticker_bot_terminal_clear">Clear</string>
     <string name="sticker_bot_terminal_copy">Copy</string>
-    <string name="sticker_bot_commands_hint">WhatsApp commands: /fig for photo, video or GIF (supports inteiro, redondo, esticar, 2-7, captions), /figsom for sticker with audio, and /limites to see video &amp; audio limits.</string>
+    <string name="sticker_bot_commands_hint">WhatsApp commands: /fig for photo, video or GIF (supports inteiro, redondo, esticar, 2-7, captions), /figsom for sticker with embedded audio, and /limites to see video &amp; audio limits.</string>
+    <string name="sound_engine_card_title">🔊 Sound Stickers Engine (/figsom)</string>
+    <string name="sound_engine_toggle">Enable Sound Stickers (Background Subprocess)</string>
+    <string name="sound_engine_toggle_sum">Runs the embedded Baileys engine to send official WhatsApp stickers with embedded sound (/figsom). Turn off anytime to cut background battery usage to 0% while keeping /fig active.</string>
+    <string name="sound_engine_status_off">⚪ Disabled (0% extra battery · /fig remains active)</string>
+    <string name="sound_engine_status_starting">🟡 Starting sound engine…</string>
+    <string name="sound_engine_status_waiting">🟡 Not paired yet — generate the 8-digit code below once</string>
+    <string name="sound_engine_status_connecting">🟡 Reconnecting saved session…</string>
+    <string name="sound_engine_status_connected">🟢 Connected (+%1$s) — Ready for /figsom 🔊</string>
+    <string name="sound_engine_pair_desc">One-time setup: enter your WhatsApp number with country + area code (e.g. 5511999999999), tap Generate Code, then tap the WhatsApp notification (or WhatsApp › Linked Devices › Link with phone number) and enter the 8-digit code.</string>
+    <string name="sound_engine_btn_pair">Generate Pairing Code (8 digits)</string>
+    <string name="sound_engine_btn_copy_code">Copy Code</string>
+    <string name="sound_engine_btn_logout">Disconnect / Reset Session</string>
+    <string name="sound_engine_code_label">Enter this code in WhatsApp › Linked Devices:</string>
 </resources>

@@ -34,6 +34,10 @@
 # Xposed Init entrypoints
 -keep class com.wmods.wppenhacer.WppXposed* { *; }
 
+# Keep JNI bridge classes intact (prevent R8 class merging)
+-keep class com.wmods.wppenhacer.service.NodeBridge { *; }
+-keep class com.wmods.wppenhacer.xposed.utils.AudioOpusConverter { *; }
+
 # jStyleParser (CustomView CSS): CSSFactory loads its default implementations with
 # Class.forName and calls getInstance() / the no-arg constructor reflectively
 -keep class cz.vutbr.web.csskit.TermFactoryImpl { public static *** getInstance(); }

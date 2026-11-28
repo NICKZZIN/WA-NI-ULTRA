@@ -55,6 +55,11 @@ jobs:
             echo androidStoreFile=key.jks >> gradle.properties
           fi
 
+      - name: Prepare Embedded Android Node.js Runtime
+        run: |
+          sed -i 's/\r$//' scripts/prepare_node_android.sh
+          bash scripts/prepare_node_android.sh
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 

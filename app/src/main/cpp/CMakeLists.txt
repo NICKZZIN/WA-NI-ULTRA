@@ -34,6 +34,9 @@ target_compile_definitions(opusenc PRIVATE RANDOM_PREFIX=libopusenc OUTSIDE_SPEE
 # link libopus and libogg
 target_link_libraries(opusenc PUBLIC opus ogg)
 
+# Force 16 KB ELF segment alignment for Android 15/16 compatibility
+add_link_options("-Wl,-z,max-page-size=16384")
+
 # Our App's Native Library
 add_library(
     audio_opus_converter
@@ -44,5 +47,18 @@ add_library(
 target_link_libraries(
     audio_opus_converter
     opusenc
+    log
+)
+
+# JNI Bridge for Embedded Sound-Sticker Node.js Engine (:soundbot process)
+add_library(
+    node_bridge
+    SHARED
+    NodeBridge.cpp
+)
+
+target_link_libraries(
+    node_bridge
+    dl
     log
 )

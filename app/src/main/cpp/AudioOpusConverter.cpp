@@ -19,8 +19,10 @@ Java_com_wmods_wppenhacer_xposed_utils_AudioOpusConverter_nativeInitOpusEncoder(
         return 0;
     }
     
-    // Force bitrate to 64000
-    ope_encoder_ctl(enc, OPUS_SET_BITRATE(64000));
+    // Match WhatsApp & kuebot voice-note Opus settings (32 kbps VBR VoIP, keeps up to 20s well under 256 KB)
+    ope_encoder_ctl(enc, OPUS_SET_BITRATE(32000));
+    ope_encoder_ctl(enc, OPUS_SET_VBR(1));
+    ope_encoder_ctl(enc, OPUS_SET_APPLICATION(OPUS_APPLICATION_VOIP));
     
     return reinterpret_cast<jlong>(enc);
 }

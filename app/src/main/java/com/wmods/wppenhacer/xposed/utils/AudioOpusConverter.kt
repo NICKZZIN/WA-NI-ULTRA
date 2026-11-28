@@ -379,7 +379,13 @@ object AudioOpusConverter {
         var inputSampleRate = OPUS_SAMPLE_RATE
         var inputChannels = 1
         var firstPtsUs = -1L
+        var paddedLeadingSilence = false
         val endLimitUs = if (maxDurationUs >= Long.MAX_VALUE / 2) Long.MAX_VALUE else maxDurationUs
+        val maxPcmBytes = if (endLimitUs < Long.MAX_VALUE) {
+            (((endLimitUs * OPUS_SAMPLE_RATE) / 1_000_000L).toInt().coerceAtLeast(1)) * 2
+        } else {
+            Int.MAX_VALUE
+        }
         val pcmChunks = ArrayList<ByteArray>()
         var totalPcmBytes = 0
 
@@ -422,18 +428,34 @@ object AudioOpusConverter {
                 val eos = (decoderInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
 
                 if (decoderInfo.size > 0 && pcmBuf != null && decoderInfo.presentationTimeUs >= startUs) {
+                    // Pad AAC edit-list / start gap with silence from PTS=0 (prevents WhatsApp "Couldn't play sticker sound")
+                    if (!paddedLeadingSilence) {
+                        paddedLeadingSilence = true
+                        val gapUs = decoderInfo.presentationTimeUs - startUs
+                        if (gapUs in 20_000L..500_000L) {
+                            val padBytes = (((gapUs * OPUS_SAMPLE_RATE) / 1_000_000L).toInt()) * 2
+                            if (padBytes > 0) {
+                                pcmChunks.add(ByteArray(padBytes))
+                                totalPcmBytes += padBytes
+                            }
+                        }
+                    }
+
                     pcmBuf.position(decoderInfo.offset)
                     pcmBuf.limit(decoderInfo.offset + decoderInfo.size)
 
                     val resampled = resampleAndDownmix(pcmBuf, inputSampleRate, inputChannels)
-                    if (resampled.isNotEmpty()) {
-                        pcmChunks.add(resampled)
-                        totalPcmBytes += resampled.size
+                    if (resampled.isNotEmpty() && totalPcmBytes < maxPcmBytes) {
+                        val take = min(resampled.size, maxPcmBytes - totalPcmBytes) and 0x7FFFFFFE
+                        if (take > 0) {
+                            pcmChunks.add(if (take == resampled.size) resampled else resampled.copyOf(take))
+                            totalPcmBytes += take
+                        }
                     }
                 }
 
                 decoder.releaseOutputBuffer(outIdx, false)
-                if (eos) decoderDone = true
+                if (eos || totalPcmBytes >= maxPcmBytes) decoderDone = true
             }
         }
 

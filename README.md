@@ -3,14 +3,15 @@
 Módulo Xposed completo para **WhatsApp** e **WhatsApp Business** (via LSPosed / Vector / YukiHookAPI 1.5), **100% gratuito**, **100% traduzido em Português** e com **Bot de Figurinhas e Áudio integrado** — sem chaves de API externas, sem pareamento e sem planos pagos.
 
 - **Telegram:** [@NickC137](https://t.me/NickC137)
-- **Versão atual:** `1.7.4`
+- **Versão atual:** `1.7.5`
 
 ---
 
-## Principais Novidades (v1.7.4)
+## Principais Novidades (v1.7.5)
 
-### 1. Bot de Figurinhas e Áudio 100% Integrado (Sem Parear e 0% Bateria Parado)
-- **Sem QR Code / Sem Pareamento / Envio 100% em Segundo Plano:** roda diretamente dentro do próprio WhatsApp via Xposed. Cria e envia figurinhas estáticas (imagem) e animadas (vídeo/GIF) — além do áudio Ogg/Opus 48 kHz sincronizado no `/figsom` — silenciosamente em segundo plano **sem reiniciar o WhatsApp e sem abrir tela de pré-visualização**. Quando parado, não mantém conexões nem threads ativas (**0% de consumo de bateria em segundo plano**).
+### 1. Bot de Figurinhas + Motor Embutido de Figurinhas com Som Reais (`/figsom`)
+- **Figurinhas com Som 100% Oficiais do WhatsApp (Subprocesso Node.js + Baileys Embutido):** roda um motor isolado (`:soundbot`) com `@whiskeysockets/baileys` + empacotamento `134 › 1 › 26 › 26` + `streamingSidecar` e sincronia exata de duração áudio/animação. Envia **Figurinhas com Som reais** (imagem/vídeo animado + som embutidos numa única figurinha oficial do WhatsApp, que toca em qualquer aparelho, favorita com som e encaminha com som — inclusive no seu próprio chat `wa.me`!).
+- **Conexão única por Código de 8 Dígitos direto no celular + Chave Liga/Desliga de Bateria:** gere o código de 8 dígitos direto no Painel do Bot do WA-NI-ULTRA uma única vez. Quando não quiser gastar bateria extra, basta desligar a chave **"Ativar Figurinhas com Som"** para encerrar totalmente o subprocesso (`0%` de bateria extra e `0 MB` de RAM), mantendo o `/fig` e `/limites` ativos via Xposed!
 - **Comandos no WhatsApp com prefixo `/` (funcionam na legenda da foto/vídeo, respondendo/marcando a mídia ou mandando logo em seguida):**
   - **`/fig`** — transforma foto, GIF ou vídeo (padrão 6s, até 10s) em figurinha 512×512 com metadados EXIF personalizados (Pacote e Autor), envia na conversa e salva automaticamente nos **Favoritos**.
     - Aceita modos (`cortar` padrão, `inteiro`/`ajustar` com bordas transparentes, `esticar`, `redondo`), trecho de vídeo (`/fig 2-7` ou `/fig 5s`), cor e legenda estilo meme (`/fig redondo amarelo bom dia`).
