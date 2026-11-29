@@ -39,13 +39,13 @@ object WebpStickerEncoder {
     const val STICKER_SIZE = 512
     const val MAX_STATIC_BYTES = 98_000
     const val MAX_ANIMATED_BYTES = 490_000
-    const val DEFAULT_ANIM_DURATION_MS = 6_000L
+    const val DEFAULT_ANIM_DURATION_MS = 10_000L
     const val MAX_ANIM_DURATION_MS = 10_000L
-    const val DEFAULT_SOUND_ANIM_DURATION_MS = 5_000L
+    const val DEFAULT_SOUND_ANIM_DURATION_MS = 10_000L
     const val MAX_SOUND_STILL_DURATION_MS = 10_000L
-    const val MAX_SOUND_LONG_ANIM_DURATION_MS = 10_000L
+    const val MAX_SOUND_LONG_ANIM_DURATION_MS = 15_000L
     const val MAX_SOUND_LONG_STILL_DURATION_MS = 20_000L
-    private const val MAX_EXTRACTED_FRAMES = 75
+    private const val MAX_EXTRACTED_FRAMES = 105
 
     private data class AnimEncodingStep(
         val maxFps: Int,
@@ -54,14 +54,15 @@ object WebpStickerEncoder {
     )
 
     // Smooth FPS ladder inspired by whatsapp-figurinhas-com-som & kuebot:
-    // preserves 12-15 FPS fluidity by reducing internal detail before dropping FPS.
+    // preserves fluidity and keeps up to 10s animations reliably under 490 KB.
     private val ANIM_LADDER = arrayOf(
         AnimEncodingStep(maxFps = 15, quality = 64, detailSize = 512),
         AnimEncodingStep(maxFps = 15, quality = 46, detailSize = 512),
         AnimEncodingStep(maxFps = 12, quality = 42, detailSize = 432),
         AnimEncodingStep(maxFps = 12, quality = 32, detailSize = 360),
-        AnimEncodingStep(maxFps = 10, quality = 26, detailSize = 300),
-        AnimEncodingStep(maxFps = 8, quality = 18, detailSize = 256)
+        AnimEncodingStep(maxFps = 10, quality = 26, detailSize = 312),
+        AnimEncodingStep(maxFps = 8, quality = 20, detailSize = 256),
+        AnimEncodingStep(maxFps = 6, quality = 15, detailSize = 208)
     )
 
     enum class FitMode {
@@ -408,8 +409,8 @@ object WebpStickerEncoder {
                             .toInt().coerceIn(firstIdx + 1, videoFrameCount)
                         val spanCount = (endIdx - firstIdx).coerceAtLeast(1)
 
-                        // Decode in small sequential batches of up to 16 frames to keep peak RAM low
-                        if (spanCount <= 180) {
+                        // Decode in small sequential batches of up to 16 frames to keep peak RAM low (supports full 10s @ 30fps)
+                        if (spanCount <= 360) {
                             val wantedIndices = IntArray(totalFrames) { f ->
                                 (firstIdx + (f.toLong() * spanCount / totalFrames).toInt())
                                     .coerceIn(firstIdx, endIdx - 1)

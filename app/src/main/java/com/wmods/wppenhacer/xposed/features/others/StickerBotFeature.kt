@@ -33,9 +33,15 @@ import com.wmods.wppenhacer.xposed.core.components.FMessageWpp
 import com.wmods.wppenhacer.xposed.core.devkit.Unobfuscator
 import com.wmods.wppenhacer.xposed.features.providers.ContextMenuActionProvider
 import com.wmods.wppenhacer.xposed.utils.AudioOpusConverter
+import com.wmods.wppenhacer.xposed.utils.HKDF
 import com.wmods.wppenhacer.xposed.utils.ReflectionUtils
 import com.wmods.wppenhacer.xposed.utils.Utils
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.File
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
@@ -310,6 +316,12 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                         val msgRowId = values.getAsLong("message_row_id") ?: rowId
                         if (isCommandCandidate(text) && msgRowId > 0L) {
                             inspectMessageById(db, msgRowId, text)
+                        }
+                    }
+                    "message_quoted", "message_quoted_media" -> {
+                        val msgRowId = values.getAsLong("message_row_id") ?: -1L
+                        if (msgRowId > 0L) {
+                            inspectMessageById(db, msgRowId)
                         }
                     }
                 }
@@ -1386,42 +1398,78 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             }
         }
 
-        // 2. Quoted / marked message in message_quoted
-        var quotedFile: File? = null
-        var quotedType = -1
-        val quotedKeyId = runCatching {
-            db.rawQuery(
-                "SELECT key_id FROM message_quoted WHERE message_row_id = ? LIMIT 1",
-                arrayOf(messageRowId.toString())
-            ).use { cursor ->
-                if (cursor.moveToFirst()) cursor.getString(0) else null
-            }
-        }.getOrNull()
+            // 2. Quoted / marked message in message_quoted (retry up to 2.5s because WhatsApp inserts message_quoted right AFTER message)
+            var quotedFile: File? = null
+            var quotedType = -1
+            var quotedKeyId: String? = null
 
-        if (!quotedKeyId.isNullOrBlank()) {
-            var originalRowId = -1L
-            runCatching {
-                db.rawQuery(
-                    "SELECT _id, message_type FROM message WHERE key_id = ? ORDER BY _id DESC LIMIT 1",
-                    arrayOf(quotedKeyId)
-                ).use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        originalRowId = cursor.getLong(0)
-                        quotedType = cursor.getInt(1)
+            val quoteAttempts = if (messageType == 0) 10 else 3
+            for (qTry in 1..quoteAttempts) {
+                runCatching {
+                    db.rawQuery(
+                        "SELECT key_id, message_type FROM message_quoted WHERE message_row_id = ? LIMIT 1",
+                        arrayOf(messageRowId.toString())
+                    ).use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            quotedKeyId = if (cursor.isNull(0)) null else cursor.getString(0)
+                            if (!cursor.isNull(1)) quotedType = cursor.getInt(1)
+                        }
                     }
                 }
+                if (!quotedKeyId.isNullOrBlank()) break
+                if (qTry < quoteAttempts) Thread.sleep(250L)
             }
-            if (originalRowId > 0L) {
-                quotedFile = queryMediaPathByRowId(db, originalRowId)
+
+            if (!quotedKeyId.isNullOrBlank()) {
+                var originalRowId = -1L
+                runCatching {
+                    db.rawQuery(
+                        "SELECT _id, message_type FROM message WHERE key_id = ? ORDER BY _id DESC LIMIT 1",
+                        arrayOf(quotedKeyId)
+                    ).use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            originalRowId = cursor.getLong(0)
+                            quotedType = cursor.getInt(1)
+                        }
+                    }
+                }
+                if (originalRowId > 0L) {
+                    quotedFile = queryMediaPathByRowId(db, originalRowId)
+                    if (quotedFile == null) {
+                        for (attempt in 1..8) {
+                            Thread.sleep(300L)
+                            quotedFile = queryMediaPathByRowId(db, originalRowId)
+                            if (quotedFile != null) break
+                        }
+                    }
+                }
+                // Fallback 1: check message_quoted_media.file_path directly on the reply row
                 if (quotedFile == null) {
-                    for (attempt in 1..12) {
-                        Thread.sleep(400L)
-                        quotedFile = queryMediaPathByRowId(db, originalRowId)
-                        if (quotedFile != null) break
+                    quotedFile = queryQuotedMediaPathOnDisk(db, messageRowId)
+                }
+                // Fallback 2: if older media isn't on disk anymore or wasn't auto-downloaded, download & decrypt via MMS media_key!
+                if (quotedFile == null && originalRowId > 0L) {
+                    quotedFile = downloadAndDecryptFromTable(db, "message_media", originalRowId, quotedType)
+                }
+                if (quotedFile == null) {
+                    quotedFile = downloadAndDecryptFromTable(db, "message_quoted_media", messageRowId, quotedType)
+                }
+                // Fallback 3: ask Baileys cache if available
+                if (quotedFile == null && !quotedKeyId.isNullOrBlank()) {
+                    val dlBytes = SoundBotClient.downloadMediaByKey(quotedKeyId!!)
+                    if (dlBytes != null && dlBytes.isNotEmpty()) {
+                        val ext = when (quotedType) {
+                            2 -> "opus"
+                            3 -> "mp4"
+                            13 -> "gif"
+                            else -> "jpg"
+                        }
+                        val cacheOut = File(File(Utils.application.cacheDir, "sticker_bot").apply { mkdirs() }, "q_${System.currentTimeMillis()}.$ext")
+                        cacheOut.writeBytes(dlBytes)
+                        quotedFile = cacheOut
                     }
                 }
             }
-        }
 
         // Case A: Own message has visual media (photo/video with caption /fig or /figsom)
         if (ownFile != null && !isAudioOnly(ownFile, messageType)) {
@@ -1531,9 +1579,121 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             ).use { cursor ->
                 if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getString(0) else null
             }
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
+        }.getOrNull()?.takeIf { it.isNotBlank() }
 
+        if (relPath != null) {
+            resolveMediaPathOnDisk(relPath)?.let { return it }
+        }
+
+        // Deduplicated file_hash lookup: if this row's file_path is null/moved, check other message_media rows with identical file_hash
+        return runCatching {
+            db.rawQuery(
+                "SELECT mm2.file_path FROM message_media mm1 " +
+                    "JOIN message_media mm2 ON mm1.file_hash = mm2.file_hash " +
+                    "WHERE mm1.message_row_id = ? AND mm1.file_hash IS NOT NULL AND mm2.file_path IS NOT NULL LIMIT 6",
+                arrayOf(rowId.toString())
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val altPath = cursor.getString(0)?.takeIf { it.isNotBlank() } ?: continue
+                    resolveMediaPathOnDisk(altPath)?.let { return@use it }
+                }
+                null
+            }
+        }.getOrNull()
+    }
+
+    private fun queryQuotedMediaPathOnDisk(db: SQLiteDatabase, replyRowId: Long): File? {
+        if (!db.isOpen) return null
+        val relPath = runCatching {
+            db.rawQuery(
+                "SELECT file_path FROM message_quoted_media WHERE message_row_id = ? LIMIT 1",
+                arrayOf(replyRowId.toString())
+            ).use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getString(0) else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
         return resolveMediaPathOnDisk(relPath)
+    }
+
+    /**
+     * Downloads and decrypts old/undownloaded media directly from WhatsApp's CDN (`mmg.whatsapp.net`)
+     * using `direct_path` + `media_key` stored in `message_media` or `message_quoted_media`.
+     */
+    private fun downloadAndDecryptFromTable(
+        db: SQLiteDatabase,
+        tableName: String,
+        rowId: Long,
+        mediaTypeHint: Int
+    ): File? {
+        if (!db.isOpen || rowId <= 0L) return null
+        return runCatching {
+            var url: String? = null
+            var directPath: String? = null
+            var mediaKey: ByteArray? = null
+            var mimeType: String? = null
+
+            db.rawQuery(
+                "SELECT message_url, direct_path, media_key, mime_type FROM $tableName WHERE message_row_id = ? LIMIT 1",
+                arrayOf(rowId.toString())
+            ).use { cursor ->
+                if (!cursor.moveToFirst()) return@runCatching null
+                url = if (cursor.isNull(0)) null else cursor.getString(0)
+                directPath = if (cursor.isNull(1)) null else cursor.getString(1)
+                mediaKey = if (cursor.isNull(2)) null else cursor.getBlob(2)
+                mimeType = if (cursor.isNull(3)) null else cursor.getString(3)
+            }
+
+            val keyBytes = mediaKey?.takeIf { it.size == 32 } ?: return@runCatching null
+            val finalUrl = when {
+                !directPath.isNullOrBlank() -> "https://mmg.whatsapp.net$directPath"
+                !url.isNullOrBlank() && url!!.startsWith("https://") -> url!!
+                else -> return@runCatching null
+            }
+
+            val mime = mimeType.orEmpty().lowercase(Locale.ROOT)
+            val hkdfInfo = when {
+                mediaTypeHint == 2 || mime.startsWith("audio") -> "WhatsApp Audio Keys"
+                mediaTypeHint == 3 || mediaTypeHint == 13 || mime.startsWith("video") || mime.contains("gif") -> "WhatsApp Video Keys"
+                mediaTypeHint == 9 -> "WhatsApp Document Keys"
+                else -> "WhatsApp Image Keys"
+            }
+            val ext = when {
+                mime.contains("gif") || mediaTypeHint == 13 -> "gif"
+                mime.startsWith("video") || mediaTypeHint == 3 -> "mp4"
+                mime.contains("opus") || mime.contains("ogg") || mediaTypeHint == 2 -> "opus"
+                mime.contains("mpeg") || mime.contains("mp3") -> "mp3"
+                mime.contains("webp") -> "webp"
+                else -> "jpg"
+            }
+
+            StickerBotConsole.emitFromXposed(Utils.application, "Baixando mídia antiga do histórico do WhatsApp...")
+            val client = OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(45, TimeUnit.SECONDS)
+                .build()
+            val encBytes = client.newCall(Request.Builder().url(finalUrl).build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                resp.body.bytes()
+            }
+
+            if (encBytes.size <= 26 || encBytes.size > MAX_INPUT_FILE_BYTES + 4096) return@runCatching null
+
+            val derived = HKDF.createFor(3).deriveSecrets(
+                keyBytes,
+                hkdfInfo.toByteArray(Charsets.UTF_8),
+                112
+            )
+            val iv = derived.copyOfRange(0, 16)
+            val cipherKey = derived.copyOfRange(16, 48)
+            val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(cipherKey, "AES"), IvParameterSpec(iv))
+            val plainBytes = cipher.doFinal(encBytes, 0, encBytes.size - 10)
+
+            val outDir = File(Utils.application.cacheDir, "sticker_bot").apply { mkdirs() }
+            File(outDir, "hist_${rowId}_${System.currentTimeMillis()}.$ext").apply {
+                writeBytes(plainBytes)
+            }
+        }.getOrNull()
     }
 
     private fun resolveMediaPathOnDisk(relPath: String): File? {
@@ -1544,17 +1704,28 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             app.packageManager.getApplicationLabel(app.applicationInfo).toString()
         }.getOrDefault("WhatsApp")
 
-        val candidates = listOf(
-            File(relPath),
-            File(WppCore.getRootWhatsAppDir(), relPath),
-            File(extStorage, "Android/media/$pkg/$appLabel/$relPath"),
-            File(extStorage, "Android/media/$pkg/WhatsApp/$relPath"),
-            File(extStorage, "Android/media/$pkg/WhatsApp Business/$relPath"),
-            File(extStorage, "$appLabel/$relPath"),
-            File(extStorage, "WhatsApp/$relPath"),
-            File(extStorage, relPath),
-            File(Utils.getAccountDataDir(), relPath)
-        )
+        val candidates = ArrayList<File>(16).apply {
+            add(File(relPath))
+            add(File(WppCore.getRootWhatsAppDir(), relPath))
+            add(File(extStorage, "Android/media/$pkg/$appLabel/$relPath"))
+            add(File(extStorage, "Android/media/$pkg/WhatsApp/$relPath"))
+            add(File(extStorage, "Android/media/$pkg/WhatsApp Business/$relPath"))
+            add(File(extStorage, "$appLabel/$relPath"))
+            add(File(extStorage, "WhatsApp/$relPath"))
+            add(File(extStorage, relPath))
+            add(File(Utils.getAccountDataDir(), relPath))
+
+            // Also check Sent / Private subfolders by bare filename if moved
+            val fileName = File(relPath).name
+            if (fileName.isNotBlank()) {
+                val mediaRoot = File(extStorage, "Android/media/$pkg/$appLabel/Media")
+                for (folder in arrayOf("WhatsApp Video", "WhatsApp Images", "WhatsApp Animated Gifs", "WhatsApp Audio")) {
+                    add(File(mediaRoot, "$folder/$fileName"))
+                    add(File(mediaRoot, "$folder/Sent/$fileName"))
+                    add(File(mediaRoot, "$folder/Private/$fileName"))
+                }
+            }
+        }
         return candidates.firstOrNull { it.exists() && it.isFile && it.length() > 0L }
     }
 
@@ -1763,15 +1934,15 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             • Legenda opcional: _/fig redondo amarelo bom dia_
             
             🔊 */figsom* — Figurinha com Áudio
-            • Envie ou responda a um *vídeo* com */figsom* (usa o som do vídeo).
+            • Envie ou responda a um *vídeo* com */figsom* (inclusive vídeos antigos da conversa!).
             • Ou envie uma *foto/vídeo* com */figsom* respondendo a um *áudio*.
-            • Opções: _/figsom 3-8_, _/figsom parada_ (vídeo vira fig parada com até 10s de som), _/figsom longo_ (até 10s animada).
+            • Opções: _/figsom 2-10_, _/figsom parada_ (vídeo vira fig parada com até 10s de som), _/figsom longo_ (até 15s animada / 20s parada).
             
             📏 */limites* — Limites de Imagem, Vídeo e Áudio:
             • *Foto (estática):* 512×512 px · máx. *100 KB*
-            • *Vídeo / GIF (/fig):* duração padrão *6s* (máx. *10s*) · WebP até *500 KB* · arquivo de entrada até *16 MB*
+            • *Vídeo / GIF (/fig):* até *10s* · WebP até *500 KB* · arquivo de entrada até *16 MB*
             • *Áudio na figurinha (/figsom):*
-              - Animada (vídeo): até *5s* de som (ou *10s* com _/figsom longo_)
+              - Animada (vídeo): até *10s* de som sincronizado (ou *15s* experimental com _/figsom longo_)
               - Parada (foto ou _/figsom parada_): até *10s* de som (ou *20s* com _/figsom parada longo_)
               - Formato: Ogg/Opus mono 48 kHz (máx. *256 KB*)
               - _GIFs do WhatsApp não possuem faixa de áudio._

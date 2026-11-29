@@ -1,8 +1,7 @@
-[WA-NI-ULTRA 1.7.6]
+[WA-NI-ULTRA 1.7.7]
 
 [NEW]
-* Embedded Node.js 24 LTS + Baileys 7 Sound-Sticker Subprocess (:soundbot): delivers 100% genuine official WhatsApp Sound Stickers (/figsom) with animated/static WebP + embedded Ogg/Opus audio, official speaker icon, Favoriting with sound, and forwarding with sound
-* 1-Time 8-Digit Pairing Code directly inside WA-NI-ULTRA Bot Panel + dedicated ON/OFF switch exclusively for Sound Stickers (cuts subprocess RAM & battery to 0% when turned off while keeping /fig active)
-* Kaue Audio-Animation Sync & PTS=0 Alignment: ensures Ogg/Opus 48kHz audio never exceeds WebP animation duration and pads AAC start gaps so WhatsApp plays sound reliably
-* Smooth 15 FPS Animated Video Stickers (/fig) + 3 Slash Commands (/fig, /figsom, /limites)
+* Old Quoted Media Capture Fix (/fig & /figsom): hooks message_quoted & message_quoted_media with retry + file_hash deduplication + automatic encrypted MMS CDN download & AES-256-CBC decryption for older videos/images/audios sent before turning the bot on
+* 10-Second Native Sound Stickers (/figsom & /fig): raised default animated Sound Sticker & Video Sticker duration limit to 10s (with adaptive 490 KB WebP quality ladder and exact audio-animation sync)
+* Embedded Node.js 24 LTS + Baileys 7 Sound-Sticker Subprocess (:soundbot) with 8-Digit Pairing & 0%-battery ON/OFF switch
 * Supported WhatsApp & WhatsApp Business versions: 2.26.40.xx through 2.26.46.xx
