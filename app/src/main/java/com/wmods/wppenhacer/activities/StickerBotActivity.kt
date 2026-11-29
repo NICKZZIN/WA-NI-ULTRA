@@ -644,11 +644,11 @@ class StickerBotActivity : BaseActivity() {
         }
         sendBroadcast(intent)
         StickerBotConsole.append(
-            "Enviado via Xposed para o WhatsApp (salvo nos Favoritos${if (opusFile != null) " + áudio Opus" else ""})!"
+            "Enviado via Xposed para a conversa no WhatsApp${if (opusFile != null) " (+ áudio Opus)" else ""}!"
         )
         Toast.makeText(
             this,
-            "Figurinha enviada para os Favoritos e conversa no WhatsApp!",
+            "Figurinha enviada para a conversa no WhatsApp!",
             Toast.LENGTH_LONG
         ).show()
     }

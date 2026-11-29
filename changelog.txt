@@ -1,4 +1,4 @@
-[WA-NI-ULTRA 1.7.5]
+[WA-NI-ULTRA 1.7.6]
 
 [NEW]
 * Embedded Node.js 24 LTS + Baileys 7 Sound-Sticker Subprocess (:soundbot): delivers 100% genuine official WhatsApp Sound Stickers (/figsom) with animated/static WebP + embedded Ogg/Opus audio, official speaker icon, Favoriting with sound, and forwarding with sound

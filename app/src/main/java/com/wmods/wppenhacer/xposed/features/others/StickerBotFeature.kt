@@ -468,10 +468,8 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             val webpFile = File(webpPath)
             if (!webpFile.exists()) return
             val webpBytes = webpFile.readBytes()
-            val (savedFav, favFile, plainHash) = saveToWhatsAppStarredStickers(webpBytes)
-            if (savedFav) {
-                StickerBotConsole.emitFromXposed(app, "Figurinha do Criador Rápido salva nos Favoritos!")
-            }
+            val sha256 = MessageDigest.getInstance("SHA-256").digest(webpBytes)
+            val plainHash = Base64.encodeToString(sha256, Base64.NO_WRAP)
 
             val activeJid = WppCore.getCurrentUserJid()?.let {
                 it.userRawString ?: it.phoneRawString
@@ -493,7 +491,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             val isAnimated = isAnimatedWebpBytes(webpBytes)
 
             if (!targetJid.isNullOrBlank()) {
-                deliverMediaToChat(
+                val ok = deliverMediaToChat(
                     stickerFile = webpFile,
                     webpBytes = webpBytes,
                     plainHash = plainHash,
@@ -506,12 +504,13 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                     db = liveMsgStoreDb,
                     commandKeyId = null
                 )
+                if (ok) {
+                    Utils.showToast("Figurinha enviada no chat!", Toast.LENGTH_SHORT)
+                }
             }
-            saveToWhatsAppStarredStickers(webpBytes)
-            Utils.showToast("Figurinha salva nos Favoritos e enviada!", Toast.LENGTH_SHORT)
         } catch (t: Throwable) {
             logDebug(t)
-            StickerBotConsole.emitFromXposed(app, "Erro ao instalar figurinha: ${t.message}")
+            StickerBotConsole.emitFromXposed(app, "Erro ao enviar figurinha: ${t.message}")
         }
     }
 
@@ -730,18 +729,8 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             val sha256 = MessageDigest.getInstance("SHA-256").digest(finalWebpBytes)
             val plainHash = Base64.encodeToString(sha256, Base64.NO_WRAP)
 
-            // Save plain stickers (/fig) directly into WhatsApp Starred Stickers;
-            // for /figsom, Baileys delivers a 100% genuine synced Sound Sticker so starring in WhatsApp keeps sound!
-            val savedFav = if (fromMe && opusFile == null) {
-                val (ok, _) = saveToWhatsAppStarredStickers(finalWebpBytes)
-                if (ok) StickerBotConsole.emitFromXposed(app, "Figurinha salva nos Favoritos do WhatsApp!")
-                ok
-            } else {
-                false
-            }
-
-            // 3. Deliver sticker (via embedded Baileys engine for /figsom, or Xposed for /fig)
-            deliverMediaToChat(
+            // Send sticker directly in chat without auto-cluttering WhatsApp Starred Stickers (Favorites)
+            val deliveredOk = deliverMediaToChat(
                 stickerFile = tempStickerFile,
                 webpBytes = finalWebpBytes,
                 plainHash = plainHash,
@@ -755,18 +744,17 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 commandKeyId = commandKeyId
             )
 
-            if (fromMe && opusFile == null) {
-                saveToWhatsAppStarredStickers(finalWebpBytes)
-            }
-
-            fMessage?.let { WppCore.sendReaction(if (effectiveWithAudio && opusFile != null) "🔊" else "✅", it.getObject()) }
-            if (fromMe) {
-                Utils.showToast(
-                    if (effectiveWithAudio && opusFile != null) "Figurinha com Som 🔊 enviada!"
-                    else if (savedFav) "Figurinha enviada e salva nos Favoritos!"
-                    else "Figurinha enviada!",
-                    Toast.LENGTH_SHORT
-                )
+            if (deliveredOk) {
+                fMessage?.let { WppCore.sendReaction(if (effectiveWithAudio && opusFile != null) "🔊" else "✅", it.getObject()) }
+                if (fromMe) {
+                    Utils.showToast(
+                        if (effectiveWithAudio && opusFile != null) "Figurinha com Som 🔊 enviada no chat!"
+                        else "Figurinha enviada no chat!",
+                        Toast.LENGTH_SHORT
+                    )
+                }
+            } else {
+                fMessage?.let { WppCore.sendReaction("❌", it.getObject()) }
             }
         } catch (t: Throwable) {
             logDebug(t)
@@ -879,13 +867,13 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         chatRowId: Long,
         db: SQLiteDatabase?,
         commandKeyId: String? = null
-    ) {
+    ): Boolean {
         val app = Utils.application
-        if (chatRawJid.isNullOrBlank()) return
+        if (chatRawJid.isNullOrBlank()) return false
         val targetJid = WppCore.createUserJid(chatRawJid)
         if (targetJid == null) {
             StickerBotConsole.emitFromXposed(app, "JID inválido para envio: $chatRawJid")
-            return
+            return false
         }
 
         val activeDb = db ?: liveMsgStoreDb
@@ -904,7 +892,6 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         // Path A: 100% Genuine Official Sound Sticker via Embedded Node.js + Baileys Engine (:soundbot)
         if (hasAudio && !separateAudioMode && isSoundEngineEnabled()) {
             val opusBytes = opusFile!!.readBytes()
-            // Wake :soundbot automatically if Android put the service to sleep
             var st = SoundBotClient.getStatus(1000)
             if (st == null) {
                 StickerBotConsole.emitFromXposed(app, "Acordando motor de figurinhas com som em 2º plano...")
@@ -945,14 +932,15 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                     app,
                     "Figurinha com Som 🔊 oficial entregue no WhatsApp! (Animação + som embutidos)"
                 )
-                return
+                return true
             } else {
-                StickerBotConsole.emitFromXposed(app, "Aviso motor Baileys: ${sendRes.error}")
-                Utils.showToast(sendRes.error, Toast.LENGTH_LONG)
+                StickerBotConsole.emitFromXposed(app, "Erro motor Baileys: ${sendRes.error}")
+                Utils.showToast("Erro no som: ${sendRes.error}", Toast.LENGTH_LONG)
+                return false
             }
         }
 
-        // Path B: Plain sticker (/fig, or /figsom separado, or fallback if user hasn't paired 8-digit code yet)
+        // Path B: Plain sticker (/fig or /figsom separado)
         val stickerSent = sendStickerBubble(
             targetJid,
             stickerFile,
@@ -965,13 +953,10 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         if (stickerSent) {
             StickerBotConsole.emitFromXposed(app, "Figurinha enviada em segundo plano para $chatRawJid!")
         } else {
-            StickerBotConsole.emitFromXposed(
-                app,
-                "Figurinha pronta nos Favoritos (abra a aba ★ de figurinhas para enviar)."
-            )
+            StickerBotConsole.emitFromXposed(app, "Não foi possível enviar a figurinha automaticamente.")
         }
 
-        if (hasAudio) {
+        if (hasAudio && separateAudioMode) {
             Thread.sleep(450L)
             val audioSent = invokeMediaTypeSender(
                 targetJid = targetJid,
@@ -981,11 +966,10 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 isVoiceNote = true
             )
             if (audioSent) {
-                StickerBotConsole.emitFromXposed(app, "Nota de voz Opus 48kHz enviada em segundo plano!")
-            } else {
-                StickerBotConsole.emitFromXposed(app, "Não foi possível despachar a nota de voz Opus automaticamente.")
+                StickerBotConsole.emitFromXposed(app, "Nota de voz Opus 48kHz enviada separadamente!")
             }
         }
+        return stickerSent
     }
 
     private fun sendStickerBubble(

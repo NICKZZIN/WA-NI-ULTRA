@@ -9,12 +9,14 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { createCipheriv, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import makeWASocket, {
   Browsers,
   DisconnectReason,
   downloadMediaMessage,
+  encryptedStream,
   encodeWAMessage,
   fetchLatestBaileysVersion,
   generateWAMessageFromContent,
@@ -26,7 +28,21 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 
-export { proto, encodeWAMessage };
+// Override Termux Node's hardcoded '/data/data/com.termux/files/usr/tmp' fallback in os.tmpdir()
+const RESOLVED_DATA_DIR = path.resolve(process.env.BOT_DATA_DIR || './soundbot_data');
+const SAFE_TMP_DIR = path.join(RESOLVED_DATA_DIR, 'tmp');
+try { fs.mkdirSync(SAFE_TMP_DIR, { recursive: true }); } catch {}
+process.env.TMPDIR = SAFE_TMP_DIR;
+process.env.TMP = SAFE_TMP_DIR;
+process.env.TEMP = SAFE_TMP_DIR;
+const patchedTmpdir = () => {
+  try { fs.mkdirSync(SAFE_TMP_DIR, { recursive: true }); } catch {}
+  return SAFE_TMP_DIR;
+};
+patchedTmpdir[Symbol.toPrimitive] = () => patchedTmpdir();
+os.tmpdir = patchedTmpdir;
+
+export { proto, encodeWAMessage, encryptedStream };
 
 const FIELD_STICKER = 26;
 const FIELD_STICKER_AUDIO = 26;
