@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Environment
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.Process
@@ -65,6 +66,15 @@ class SoundStickerBotService : Service() {
         try {
             val runtimeDir = File(filesDir, "soundbot").apply { mkdirs() }
             val dataDir = File(filesDir, "soundbot_data").apply { mkdirs() }
+            val extBackupDir = runCatching {
+                File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
+                    "WA-NI-ULTRA/soundbot_sessao"
+                ).apply { mkdirs() }
+            }.getOrNull()?.takeIf { it.exists() && it.canWrite() }
+            if (extBackupDir != null) {
+                File(dataDir, "backup_path.txt").writeText(extBackupDir.absolutePath)
+            }
             val bundleFile = File(runtimeDir, "daemon.bundle.cjs")
             val certFile = File(runtimeDir, "cacert.pem")
             val logFile = File(runtimeDir, "engine.log")

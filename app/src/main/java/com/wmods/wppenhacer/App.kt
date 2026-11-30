@@ -18,7 +18,9 @@ import androidx.preference.PreferenceManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.highcapable.yukihookapi.hook.xposed.application.ModuleApplication
 import com.wmods.wppenhacer.activities.CrashReportActivity
+import com.wmods.wppenhacer.service.SoundStickerBotService
 import com.wmods.wppenhacer.utils.ConfigBackupManager
+import com.wmods.wppenhacer.xposed.features.others.StickerBotFeature
 import com.wmods.wppenhacer.xposed.utils.Utils
 import rikka.material.app.LocaleDelegate.Companion.defaultLocale
 import java.io.File
@@ -48,6 +50,9 @@ class App : ModuleApplication() {
             val mode = sharedPreferences.getString("thememode", "0")!!.toInt()
             setThemeMode(mode)
             changeLanguage(this)
+            if (sharedPreferences.getBoolean(StickerBotFeature.PREF_SOUND_ENGINE_ENABLED, false)) {
+                runCatching { SoundStickerBotService.start(this) }
+            }
         } catch (e: Exception) {
             Utils.showToast("[PREFS] Error accessing app data: ${e.message}")
         }

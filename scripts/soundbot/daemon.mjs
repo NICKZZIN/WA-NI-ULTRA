@@ -14,6 +14,7 @@ import path from 'node:path';
 import { createCipheriv, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import makeWASocket, {
   Browsers,
+  BufferJSON,
   DisconnectReason,
   downloadMediaMessage,
   encryptedStream,
@@ -21,10 +22,10 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
   generateWAMessageFromContent,
   getMediaKeys,
+  initAuthCreds,
   jidNormalizedUser,
   prepareWAMessageMedia,
   proto,
-  useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 
@@ -268,10 +269,173 @@ export async function sendSoundSticker(socket, jid, input) {
 // Daemon Runtime & Localhost Control Server (127.0.0.1:39871)
 // ---------------------------------------------------------------------------
 
-const DATA_DIR = process.env.BOT_DATA_DIR || './soundbot_data';
+const DATA_DIR = RESOLVED_DATA_DIR;
 const AUTH_DIR = path.join(DATA_DIR, 'sessao');
 const PORT = Number(process.env.BOT_PORT || 39871);
 const logger = pino({ level: 'silent' });
+
+function resolveBackupDir() {
+  try {
+    const ptr = path.join(DATA_DIR, 'backup_path.txt');
+    if (fs.existsSync(ptr)) {
+      const p = fs.readFileSync(ptr, 'utf8').trim();
+      if (p) return p;
+    }
+  } catch {}
+  return '';
+}
+
+let tmpSeq = 0;
+const fileWriteChains = new Map();
+
+function enqueueFileOp(key, fn) {
+  const prev = fileWriteChains.get(key) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  fileWriteChains.set(key, next.catch(() => {}));
+  return next;
+}
+
+async function atomicWriteFileSyncDisk(filePath, contentStr) {
+  const tmpPath = `${filePath}.${process.pid}.${++tmpSeq}.tmp`;
+  const fh = await fsp.open(tmpPath, 'w', 0o600);
+  try {
+    await fh.writeFile(contentStr, 'utf8');
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
+  await fsp.rename(tmpPath, filePath);
+}
+
+async function safeReadJson(filePath) {
+  try {
+    const raw = await fsp.readFile(filePath, 'utf8');
+    if (!raw || !raw.trim()) return null;
+    return JSON.parse(raw, BufferJSON.reviver);
+  } catch {
+    return null;
+  }
+}
+
+export async function useCrashProofAuthState(folder, backupFolder = '') {
+  await fsp.mkdir(folder, { recursive: true });
+  if (backupFolder) {
+    await fsp.mkdir(backupFolder, { recursive: true }).catch(() => {});
+  }
+
+  const fixFileName = (file) => String(file || '').replace(/\//g, '__').replace(/:/g, '-');
+
+  // If primary creds.json is missing/corrupt (e.g. hard reboot or app reinstall), recover from .bak or external backup!
+  let creds = await safeReadJson(path.join(folder, 'creds.json'));
+  if (!creds || (!creds.account && !creds.noiseKey)) {
+    const fromBak = await safeReadJson(path.join(folder, 'creds.json.bak'));
+    if (fromBak?.noiseKey) {
+      creds = fromBak;
+      await atomicWriteFileSyncDisk(path.join(folder, 'creds.json'), JSON.stringify(creds, BufferJSON.replacer)).catch(() => {});
+    } else if (backupFolder) {
+      const fromExt = await safeReadJson(path.join(backupFolder, 'creds.json'));
+      if (fromExt?.account && fromExt?.me?.id) {
+        try {
+          const extFiles = await fsp.readdir(backupFolder);
+          for (const f of extFiles) {
+            if (f.endsWith('.json')) {
+              await fsp.copyFile(path.join(backupFolder, f), path.join(folder, f)).catch(() => {});
+            }
+          }
+          creds = fromExt;
+        } catch {}
+      }
+    }
+  }
+
+  if (!creds) {
+    creds = initAuthCreds();
+  }
+
+  // Clean half-finished pairing state (if user generated code before reboot without completing link)
+  const hasValidPairing = Boolean(creds.account && creds.me?.id && String(creds.me.id).includes(':'));
+  if (hasValidPairing) {
+    creds.registered = true;
+  } else if (creds.me && !creds.account) {
+    delete creds.me;
+    delete creds.pairingCode;
+    creds.registered = false;
+  }
+
+  const writeData = (data, file) => {
+    const safeName = fixFileName(file);
+    const primaryPath = path.join(folder, safeName);
+    return enqueueFileOp(primaryPath, async () => {
+      const serialized = JSON.stringify(data, BufferJSON.replacer);
+      await atomicWriteFileSyncDisk(primaryPath, serialized);
+      if (safeName === 'creds.json' && data?.account && data?.me?.id) {
+        await atomicWriteFileSyncDisk(path.join(folder, 'creds.json.bak'), serialized).catch(() => {});
+      }
+      if (backupFolder) {
+        await atomicWriteFileSyncDisk(path.join(backupFolder, safeName), serialized).catch(() => {});
+      }
+    });
+  };
+
+  const readData = async (file) => {
+    const safeName = fixFileName(file);
+    const primaryPath = path.join(folder, safeName);
+    let val = await safeReadJson(primaryPath);
+    if (val == null && backupFolder) {
+      val = await safeReadJson(path.join(backupFolder, safeName));
+    }
+    return val;
+  };
+
+  const removeData = (file) => {
+    const safeName = fixFileName(file);
+    const primaryPath = path.join(folder, safeName);
+    return enqueueFileOp(primaryPath, async () => {
+      await fsp.unlink(primaryPath).catch(() => {});
+      if (backupFolder) {
+        await fsp.unlink(path.join(backupFolder, safeName)).catch(() => {});
+      }
+    });
+  };
+
+  return {
+    state: {
+      creds,
+      keys: {
+        get: async (type, ids) => {
+          const out = {};
+          await Promise.all(
+            ids.map(async (id) => {
+              let value = await readData(`${type}-${id}.json`);
+              if (type === 'app-state-sync-key' && value) {
+                value = proto.Message.AppStateSyncKeyData.fromObject(value);
+              }
+              out[id] = value;
+            })
+          );
+          return out;
+        },
+        set: async (data) => {
+          const tasks = [];
+          for (const category in data) {
+            for (const id in data[category]) {
+              const value = data[category][id];
+              const file = `${category}-${id}.json`;
+              tasks.push(value ? writeData(value, file) : removeData(file));
+            }
+          }
+          await Promise.all(tasks);
+        },
+      },
+    },
+    saveCreds: () => {
+      if (creds.account && creds.me?.id && String(creds.me.id).includes(':')) {
+        creds.registered = true;
+      }
+      return writeData(creds, 'creds.json');
+    },
+  };
+}
 
 let socket = null;
 let connectionState = 'starting'; // starting | waiting_pair | connecting | connected | logged_out
@@ -282,6 +446,7 @@ let reconnectAttempt = 0;
 let reconnectTimer = null;
 let cachedWaVersion = null;
 let qrReadyWaiters = [];
+let pendingSavePromise = Promise.resolve();
 
 const logRing = [];
 function botLog(msg) {
@@ -329,8 +494,18 @@ async function resolveBaileysVersion() {
   return undefined;
 }
 
+async function wipeAllAuthDirs() {
+  const backupDir = resolveBackupDir();
+  await fsp.rm(AUTH_DIR, { recursive: true, force: true }).catch(() => {});
+  if (backupDir) {
+    await fsp.rm(backupDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 async function connectWhatsApp({ freshSession = false } = {}) {
   clearTimeout(reconnectTimer);
+  await pendingSavePromise.catch(() => {});
+
   if (socket) {
     const prev = socket;
     socket = null;
@@ -338,15 +513,24 @@ async function connectWhatsApp({ freshSession = false } = {}) {
   }
 
   if (freshSession) {
-    await fsp.rm(AUTH_DIR, { recursive: true, force: true }).catch(() => {});
+    await wipeAllAuthDirs();
     currentPairingCode = '';
     currentQr = '';
   }
 
-  await fsp.mkdir(AUTH_DIR, { recursive: true });
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const isRegistered = Boolean(state.creds?.registered);
-  connectionState = isRegistered ? 'connecting' : 'waiting_pair';
+  const backupDir = resolveBackupDir();
+  const { state, saveCreds } = await useCrashProofAuthState(AUTH_DIR, backupDir);
+  const hasPairedAccount = Boolean(state.creds?.account && state.creds?.me?.id);
+  connectionState = hasPairedAccount ? 'connecting' : 'waiting_pair';
+  if (hasPairedAccount) {
+    botLog(`Restaurando sessão salva (+${jidNormalizedUser(state.creds.me.id).split('@')[0]})...`);
+  }
+
+  const queueSaveCreds = () => {
+    const p = saveCreds().catch((e) => botLog(`Erro ao salvar credenciais: ${e.message}`));
+    pendingSavePromise = p;
+    return p;
+  };
 
   const version = await resolveBaileysVersion();
   const current = makeWASocket({
@@ -361,14 +545,20 @@ async function connectWhatsApp({ freshSession = false } = {}) {
   socket = current;
 
   current.ev.on('creds.update', () => {
-    saveCreds().catch((e) => botLog(`Erro ao salvar credenciais: ${e.message}`));
+    void queueSaveCreds();
   });
 
-  current.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
+  current.ev.on('connection.update', async ({ connection, lastDisconnect, qr, isNewLogin }) => {
     if (socket !== current) return;
+    if (isNewLogin) {
+      state.creds.registered = true;
+      await queueSaveCreds();
+    }
     if (qr) {
       currentQr = qr;
-      if (connectionState !== 'connected') connectionState = 'waiting_pair';
+      if (!state.creds?.account && connectionState !== 'connected') {
+        connectionState = 'waiting_pair';
+      }
       notifyQrWaiters();
     }
     if (connection === 'open') {
@@ -377,10 +567,13 @@ async function connectWhatsApp({ freshSession = false } = {}) {
       currentPairingCode = '';
       currentQr = '';
       lastError = '';
+      state.creds.registered = true;
+      await queueSaveCreds();
       const userPhone = jidNormalizedUser(current.user?.id || '').split('@')[0];
-      botLog(`Conectado com sucesso na conta +${userPhone}! Pronto para /figsom 🔊`);
+      botLog(`Conectado e salvo com sucesso na conta +${userPhone}! Pronto para /figsom 🔊`);
     }
     if (connection === 'close') {
+      await pendingSavePromise.catch(() => {});
       const status = lastDisconnect?.error?.output?.statusCode;
       const reasonMsg = lastDisconnect?.error?.message || String(status || 'desconhecido');
       if (status === DisconnectReason.loggedOut) {
@@ -388,7 +581,7 @@ async function connectWhatsApp({ freshSession = false } = {}) {
         currentPairingCode = '';
         lastError = 'Sessão desconectada pelo WhatsApp. Gere um novo código de 8 dígitos para reconectar.';
         botLog(lastError);
-        fsp.rm(AUTH_DIR, { recursive: true, force: true }).catch(() => {});
+        await wipeAllAuthDirs();
         return;
       }
       if (status === DisconnectReason.connectionReplaced) {
@@ -396,9 +589,12 @@ async function connectWhatsApp({ freshSession = false } = {}) {
         botLog(lastError);
         return;
       }
+      if (state.creds?.account) {
+        connectionState = 'connecting';
+      }
       const delay = status === DisconnectReason.restartRequired
         ? 600
-        : Math.min(25_000, 1200 * Math.pow(1.8, Math.min(reconnectAttempt++, 5)));
+        : Math.min(25_000, 1500 * Math.pow(1.7, Math.min(reconnectAttempt++, 5)));
       botLog(`Reconectando em ${(delay / 1000).toFixed(1)}s (motivo: ${reasonMsg})...`);
       clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(() => {

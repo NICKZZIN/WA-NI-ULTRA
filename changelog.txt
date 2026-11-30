@@ -1,7 +1,7 @@
-[WA-NI-ULTRA 1.7.7]
+[WA-NI-ULTRA 1.7.8]
 
 [NEW]
+* Reboot & Reinstall-Proof SoundBot Session Persistence: atomic fsync writes + automatic creds.json.bak recovery + external session mirror in Documents/WA-NI-ULTRA/soundbot_sessao so pairing survives phone reboots and app updates/reinstalls
 * Old Quoted Media Capture Fix (/fig & /figsom): hooks message_quoted & message_quoted_media with retry + file_hash deduplication + automatic encrypted MMS CDN download & AES-256-CBC decryption for older videos/images/audios sent before turning the bot on
 * 10-Second Native Sound Stickers (/figsom & /fig): raised default animated Sound Sticker & Video Sticker duration limit to 10s (with adaptive 490 KB WebP quality ladder and exact audio-animation sync)
-* Embedded Node.js 24 LTS + Baileys 7 Sound-Sticker Subprocess (:soundbot) with 8-Digit Pairing & 0%-battery ON/OFF switch
 * Supported WhatsApp & WhatsApp Business versions: 2.26.40.xx through 2.26.46.xx
