@@ -54,6 +54,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 /**
  * Integrated Xposed Sticker & Sound-Sticker Bot.
@@ -76,6 +77,15 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         val isGif: Boolean,
         val isVideo: Boolean,
         val separateAudioFile: File? = null
+    )
+
+    private data class AlbumRowMeta(
+        val rowId: Long,
+        val messageType: Int,
+        val fromMe: Int,
+        val timestamp: Long,
+        val senderJidRowId: Long,
+        val text: String
     )
 
     private val completedKeys: MutableSet<String> =
@@ -422,35 +432,229 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
     }
 
     private fun registerContextMenuShortcuts() {
-        ContextMenuActionProvider.register { _, _, fMessage ->
-            if (!isBotEnabled() || !isContextShortcutEnabled() || !fMessage.isMediaFile) return@register null
-            val file = fMessage.mediaFile ?: return@register null
-            if (!file.exists()) return@register null
-            val isVid = isVideoFile(file) || fMessage.mediaType == 3 || fMessage.mediaType == 13
-            ContextMenuActionProvider.ContextMenuAction(
-                title = "Figurinha",
-                icon = R.drawable.ic_media,
-                autoDismiss = true
-            ) {
-                val chatJid = fMessage.key.remoteJid.userRawString
-                    ?: fMessage.key.remoteJid.phoneRawString
-                botWorker.execute {
-                    createAndDeliverSticker(
-                        mediaFile = file,
-                        separateAudioFile = null,
-                        isVideo = isVid,
-                        isGif = fMessage.mediaType == 13 || file.extension.equals("gif", ignoreCase = true),
-                        withAudio = false,
-                        options = WebpStickerEncoder.StickerOptions(),
-                        chatRawJid = chatJid,
-                        chatRowId = -1L,
-                        db = liveMsgStoreDb,
-                        fromMe = true,
-                        fMessage = fMessage
+        ContextMenuActionProvider.registerMulti { _, _, fMessages ->
+            if (!isBotEnabled() || !isContextShortcutEnabled()) return@registerMulti emptyList()
+
+            val mediaItems = fMessages.filter { fm ->
+                val effType = resolveEffectiveMediaType(fm)
+                !fm.isViewOnce && (
+                    effType in setOf(1, 3, 13) ||
+                        (fm.isMediaFile && effType !in setOf(2, 9, 20, 82))
                     )
+            }
+            if (mediaItems.isEmpty()) return@registerMulti emptyList()
+
+            val hasVideoWithAudio = mediaItems.any { fm ->
+                val effType = resolveEffectiveMediaType(fm)
+                val diskFile = runCatching { fm.mediaFile }.getOrNull()
+                val isGifItem = effType == 13 || diskFile?.extension?.equals("gif", ignoreCase = true) == true
+                !isGifItem && (effType == 3 || (diskFile != null && isVideoFile(diskFile)))
+            }
+
+            val isBatch = mediaItems.size > 1
+            val silentTitle = if (isBatch) "Figurinhas (${mediaItems.size})" else "Figurinha"
+            val actions = ArrayList<ContextMenuActionProvider.ContextMenuAction>(2)
+
+            // Button 1: Silent Sticker (for photos, GIFs, and videos WITHOUT sound)
+            actions.add(
+                ContextMenuActionProvider.ContextMenuAction(
+                    title = silentTitle,
+                    icon = R.drawable.ic_media,
+                    autoDismiss = true
+                ) {
+                    botWorker.execute {
+                        executeContextMenuStickerBatch(mediaItems, wantSound = false)
+                    }
+                }
+            )
+
+            // Button 2: Sound Sticker 🔊 (shown whenever a held video or album contains video)
+            if (hasVideoWithAudio) {
+                actions.add(
+                    ContextMenuActionProvider.ContextMenuAction(
+                        title = if (isBatch) "Fig. c/ Som (${mediaItems.size})" else "Fig. c/ Som",
+                        icon = R.drawable.ic_sound_sticker,
+                        autoDismiss = true
+                    ) {
+                        botWorker.execute {
+                            executeContextMenuStickerBatch(mediaItems, wantSound = true)
+                        }
+                    }
+                )
+            }
+
+            actions
+        }
+    }
+
+    private fun executeContextMenuStickerBatch(
+        mediaItems: List<FMessageWpp>,
+        wantSound: Boolean
+    ) {
+        val app = Utils.application
+        if (wantSound && !isSoundEngineEnabled()) {
+            val msg = "🔊 Ative 'Ativar Figurinhas com Som' no Painel do Bot WA-NI-ULTRA e conecte o motor para criar figurinhas com som!"
+            StickerBotConsole.emitFromXposed(app, msg)
+            Utils.showToast(msg, Toast.LENGTH_LONG)
+            return
+        }
+
+        val activeDb = liveMsgStoreDb
+        val firstFm = mediaItems.firstOrNull() ?: return
+        val (resolvedChatJid, resolvedChatRowId) = resolveChatTargetForFMessage(firstFm, activeDb)
+        if (resolvedChatJid.isNullOrBlank()) {
+            Utils.showToast("Não foi possível identificar o chat desta mídia.", Toast.LENGTH_SHORT)
+            return
+        }
+
+        val itemsToProcess = mediaItems.take(MAX_ALBUM_ITEMS)
+        if (itemsToProcess.size > 1) {
+            Utils.showToast(
+                "Processando álbum (${itemsToProcess.size} itens)...",
+                Toast.LENGTH_SHORT
+            )
+        }
+
+        for ((idx, fm) in itemsToProcess.withIndex()) {
+            val file = resolveVisualFileForFMessage(fm, activeDb)
+            if (file == null || !file.exists()) {
+                StickerBotConsole.emitFromXposed(app, "Item ${idx + 1}: mídia ainda não disponível no aparelho.")
+                continue
+            }
+            if (idx > 0) {
+                Thread.sleep(450L)
+            }
+            val isGifItem = fm.mediaType == 13 ||
+                file.extension.equals("gif", ignoreCase = true) ||
+                file.parentFile?.name?.contains("Gif", ignoreCase = true) == true
+            val isVidItem = isVideoFile(file) || fm.mediaType == 3 || isGifItem
+            val itemWithAudio = wantSound && isVidItem && !isGifItem
+            val itemOpts = parseStickerOptions(
+                rawText = if (itemWithAudio) "/figsom" else "/fig",
+                isSoundCmd = itemWithAudio,
+                isVideo = isVidItem
+            )
+            val keyIdForQuote = runCatching { fm.key.messageID }.getOrNull()?.takeIf { it.isNotBlank() }
+
+            createAndDeliverSticker(
+                mediaFile = file,
+                separateAudioFile = null,
+                isVideo = isVidItem,
+                isGif = isGifItem,
+                withAudio = itemWithAudio,
+                options = itemOpts,
+                chatRawJid = resolvedChatJid,
+                chatRowId = resolvedChatRowId,
+                db = activeDb,
+                fromMe = true,
+                fMessage = if (itemsToProcess.size == 1) fm else if (idx == 0) fm else null,
+                commandKeyId = keyIdForQuote,
+                suppressPerItemToast = itemsToProcess.size > 1 && idx < itemsToProcess.lastIndex
+            )
+        }
+    }
+
+    private fun resolveEffectiveMediaType(fm: FMessageWpp): Int {
+        val direct = fm.mediaType
+        if (direct > 0) return direct
+        val db = liveMsgStoreDb ?: return direct
+        if (!db.isOpen) return direct
+        val rowId = fm.rowId
+        if (rowId > 0L) {
+            runCatching {
+                db.rawQuery(
+                    "SELECT message_type FROM message WHERE _id = ? LIMIT 1",
+                    arrayOf(rowId.toString())
+                ).use { c ->
+                    if (c.moveToFirst()) return c.getInt(0)
                 }
             }
         }
+        val msgKeyId = runCatching { fm.key.messageID }.getOrNull()
+        if (!msgKeyId.isNullOrBlank()) {
+            runCatching {
+                db.rawQuery(
+                    "SELECT message_type FROM message WHERE key_id = ? ORDER BY _id DESC LIMIT 1",
+                    arrayOf(msgKeyId)
+                ).use { c ->
+                    if (c.moveToFirst()) return c.getInt(0)
+                }
+            }
+        }
+        return direct
+    }
+
+    private fun resolveChatTargetForFMessage(
+        fm: FMessageWpp,
+        db: SQLiteDatabase?
+    ): Pair<String?, Long> {
+        var chatRowId = -1L
+        var dbJid: String? = null
+        if (db != null && db.isOpen) {
+            val rowId = fm.rowId
+            val msgKeyId = runCatching { fm.key.messageID }.getOrNull()
+            runCatching {
+                if (rowId > 0L) {
+                    db.rawQuery(
+                        "SELECT chat_row_id FROM message WHERE _id = ? LIMIT 1",
+                        arrayOf(rowId.toString())
+                    ).use { c ->
+                        if (c.moveToFirst()) chatRowId = c.getLong(0)
+                    }
+                }
+                if (chatRowId <= 0L && !msgKeyId.isNullOrBlank()) {
+                    db.rawQuery(
+                        "SELECT chat_row_id FROM message WHERE key_id = ? ORDER BY _id DESC LIMIT 1",
+                        arrayOf(msgKeyId)
+                    ).use { c ->
+                        if (c.moveToFirst()) chatRowId = c.getLong(0)
+                    }
+                }
+                if (chatRowId > 0L) {
+                    dbJid = resolveChatJid(db, chatRowId)
+                }
+            }
+        }
+        val fallbackJid = runCatching {
+            fm.key.remoteJid.userRawString ?: fm.key.remoteJid.phoneRawString
+        }.getOrNull() ?: WppCore.getCurrentUserJid()?.let {
+            it.userRawString ?: it.phoneRawString
+        }
+        return Pair(dbJid ?: fallbackJid, chatRowId)
+    }
+
+    private fun resolveVisualFileForFMessage(
+        fm: FMessageWpp,
+        db: SQLiteDatabase?
+    ): File? {
+        runCatching { fm.mediaFile }
+            .getOrNull()
+            ?.takeIf { it.exists() && it.length() > 0L }
+            ?.let { return it }
+
+        if (db == null || !db.isOpen) return null
+        var targetRowId = fm.rowId
+        var targetType = fm.mediaType
+        if (targetRowId <= 0L) {
+            val msgKeyId = runCatching { fm.key.messageID }.getOrNull()
+            if (!msgKeyId.isNullOrBlank()) {
+                runCatching {
+                    db.rawQuery(
+                        "SELECT _id, message_type FROM message WHERE key_id = ? ORDER BY _id DESC LIMIT 1",
+                        arrayOf(msgKeyId)
+                    ).use { c ->
+                        if (c.moveToFirst()) {
+                            targetRowId = c.getLong(0)
+                            targetType = c.getInt(1)
+                        }
+                    }
+                }
+            }
+        }
+        if (targetRowId > 0L) {
+            return resolveSingleRowMediaFile(db, targetRowId, targetType, allowCdnDownload = true)
+        }
+        return null
     }
 
     private fun registerStudioBroadcastReceiver() {
@@ -551,14 +755,21 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 return
             }
 
-            val mediaPair = resolveMediaPairForCommand(db, rowId, chatRowId, messageType, cmd == BotCmd.SOUND_STICKER)
-            if (mediaPair == null || !mediaPair.visualFile.exists()) {
+            val mediaBatch = resolveMediaBatchForCommand(
+                db = db,
+                messageRowId = rowId,
+                chatRowId = chatRowId,
+                messageType = messageType,
+                wantSound = cmd == BotCmd.SOUND_STICKER
+            ).filter { it.visualFile.exists() }
+
+            if (mediaBatch.isEmpty()) {
                 if (messageType == 0) {
                     completedKeys.add(keyId)
                     val msg = if (cmd == BotCmd.SOUND_STICKER) {
-                        "Para */figsom*, envie ou responda a um vídeo, ou envie uma foto/vídeo respondendo a um áudio."
+                        "Para */figsom*, envie ou responda a um vídeo/álbum, ou envie uma foto/vídeo respondendo a um áudio."
                     } else {
-                        "Para */fig*, envie uma foto, vídeo ou GIF com */fig* na legenda ou responda a uma mídia com */fig*."
+                        "Para */fig*, envie uma foto, vídeo, GIF ou álbum com */fig* na legenda ou responda a uma mídia/álbum com */fig*."
                     }
                     StickerBotConsole.emitFromXposed(Utils.application, msg)
                     if (fromMe) {
@@ -569,34 +780,47 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             }
 
             completedKeys.add(keyId)
-            val parsedOpts = parseStickerOptions(rawText, cmd == BotCmd.SOUND_STICKER, mediaPair.isVideo)
-            val wantAudio = cmd == BotCmd.SOUND_STICKER &&
-                (mediaPair.separateAudioFile != null || (mediaPair.isVideo && !mediaPair.isGif))
-
-            if (cmd == BotCmd.SOUND_STICKER && !wantAudio) {
-                val warnMsg = if (mediaPair.isGif) {
-                    "GIFs do WhatsApp não possuem som 🔇 Enviando figurinha animada sem som."
-                } else {
-                    "Foto não possui som próprio 🔇 Responda a um áudio com */figsom* para combinar foto + áudio. Enviando figurinha normal."
-                }
-                StickerBotConsole.emitFromXposed(Utils.application, warnMsg)
-                if (fromMe) Utils.showToast(warnMsg, Toast.LENGTH_LONG)
+            val isAlbumBatch = mediaBatch.size > 1
+            if (isAlbumBatch) {
+                val albumMsg = "📦 Álbum detectado (${mediaBatch.size} mídias)! Criando figurinhas..."
+                StickerBotConsole.emitFromXposed(Utils.application, albumMsg)
+                if (fromMe) Utils.showToast(albumMsg, Toast.LENGTH_SHORT)
             }
 
-            createAndDeliverSticker(
-                mediaFile = mediaPair.visualFile,
-                separateAudioFile = mediaPair.separateAudioFile,
-                isVideo = mediaPair.isVideo,
-                isGif = mediaPair.isGif,
-                withAudio = wantAudio,
-                options = parsedOpts,
-                chatRawJid = chatJid,
-                chatRowId = chatRowId,
-                db = db,
-                fromMe = fromMe,
-                fMessage = null,
-                commandKeyId = keyId
-            )
+            for ((idx, mediaPair) in mediaBatch.withIndex()) {
+                if (idx > 0) {
+                    Thread.sleep(450L)
+                }
+                val parsedOpts = parseStickerOptions(rawText, cmd == BotCmd.SOUND_STICKER, mediaPair.isVideo)
+                val wantAudio = cmd == BotCmd.SOUND_STICKER &&
+                    (mediaPair.separateAudioFile != null || (mediaPair.isVideo && !mediaPair.isGif))
+
+                if (!isAlbumBatch && cmd == BotCmd.SOUND_STICKER && !wantAudio) {
+                    val warnMsg = if (mediaPair.isGif) {
+                        "GIFs do WhatsApp não possuem som 🔇 Enviando figurinha animada sem som."
+                    } else {
+                        "Foto não possui som próprio 🔇 Responda a um áudio com */figsom* para combinar foto + áudio. Enviando figurinha normal."
+                    }
+                    StickerBotConsole.emitFromXposed(Utils.application, warnMsg)
+                    if (fromMe) Utils.showToast(warnMsg, Toast.LENGTH_LONG)
+                }
+
+                createAndDeliverSticker(
+                    mediaFile = mediaPair.visualFile,
+                    separateAudioFile = mediaPair.separateAudioFile,
+                    isVideo = mediaPair.isVideo,
+                    isGif = mediaPair.isGif,
+                    withAudio = wantAudio,
+                    options = parsedOpts,
+                    chatRawJid = chatJid,
+                    chatRowId = chatRowId,
+                    db = db,
+                    fromMe = fromMe,
+                    fMessage = null,
+                    commandKeyId = keyId,
+                    suppressPerItemToast = isAlbumBatch && idx < mediaBatch.lastIndex
+                )
+            }
         } catch (t: Throwable) {
             logDebug(t)
             StickerBotConsole.emitFromXposed(Utils.application, "Erro no bot: ${t.message}")
@@ -615,7 +839,8 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         db: SQLiteDatabase?,
         fromMe: Boolean,
         fMessage: FMessageWpp?,
-        commandKeyId: String? = null
+        commandKeyId: String? = null,
+        suppressPerItemToast: Boolean = false
     ) {
         val app = Utils.application
         try {
@@ -758,7 +983,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
 
             if (deliveredOk) {
                 fMessage?.let { WppCore.sendReaction(if (effectiveWithAudio && opusFile != null) "🔊" else "✅", it.getObject()) }
-                if (fromMe) {
+                if (fromMe && !suppressPerItemToast) {
                     Utils.showToast(
                         if (effectiveWithAudio && opusFile != null) "Figurinha com Som 🔊 enviada no chat!"
                         else "Figurinha enviada no chat!",
@@ -1378,17 +1603,17 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
     }
 
     /**
-     * Resolves the visual media (image/video/GIF) and optional separate audio file (for `/figsom`
-     * when combining a photo/video with a quoted or recent voice note/MP3, just like kuebot).
+     * Resolves single or multi-item WhatsApp Media Albums (4+ grouped photos/videos, captioned albums,
+     * quoted albums, and follow-up commands sent right after an album) plus optional separate audio.
      */
-    private fun resolveMediaPairForCommand(
+    private fun resolveMediaBatchForCommand(
         db: SQLiteDatabase,
         messageRowId: Long,
         chatRowId: Long,
         messageType: Int,
         wantSound: Boolean
-    ): ResolvedMediaPair? {
-        // 1. Own message media (caption command on an image or video)
+    ): List<ResolvedMediaPair> {
+        // 1. Own message media (caption command on an image, video, or the 1st item of an outgoing album)
         var ownFile: File? = queryMediaPathByRowId(db, messageRowId)
         if (ownFile == null && messageType != 0) {
             for (attempt in 1..35) {
@@ -1398,122 +1623,290 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             }
         }
 
-            // 2. Quoted / marked message in message_quoted (retry up to 2.5s because WhatsApp inserts message_quoted right AFTER message)
-            var quotedFile: File? = null
-            var quotedType = -1
-            var quotedKeyId: String? = null
+        // 2. Quoted / marked message in message_quoted (retry up to 2.5s because WhatsApp inserts message_quoted right AFTER message)
+        var quotedFile: File? = null
+        var quotedType = -1
+        var quotedKeyId: String? = null
+        var quotedOriginalRowId = -1L
 
-            val quoteAttempts = if (messageType == 0) 10 else 3
-            for (qTry in 1..quoteAttempts) {
-                runCatching {
-                    db.rawQuery(
-                        "SELECT key_id, message_type FROM message_quoted WHERE message_row_id = ? LIMIT 1",
-                        arrayOf(messageRowId.toString())
-                    ).use { cursor ->
-                        if (cursor.moveToFirst()) {
-                            quotedKeyId = if (cursor.isNull(0)) null else cursor.getString(0)
-                            if (!cursor.isNull(1)) quotedType = cursor.getInt(1)
-                        }
-                    }
-                }
-                if (!quotedKeyId.isNullOrBlank()) break
-                if (qTry < quoteAttempts) Thread.sleep(250L)
-            }
-
-            if (!quotedKeyId.isNullOrBlank()) {
-                var originalRowId = -1L
-                runCatching {
-                    db.rawQuery(
-                        "SELECT _id, message_type FROM message WHERE key_id = ? ORDER BY _id DESC LIMIT 1",
-                        arrayOf(quotedKeyId)
-                    ).use { cursor ->
-                        if (cursor.moveToFirst()) {
-                            originalRowId = cursor.getLong(0)
-                            quotedType = cursor.getInt(1)
-                        }
-                    }
-                }
-                if (originalRowId > 0L) {
-                    quotedFile = queryMediaPathByRowId(db, originalRowId)
-                    if (quotedFile == null) {
-                        for (attempt in 1..8) {
-                            Thread.sleep(300L)
-                            quotedFile = queryMediaPathByRowId(db, originalRowId)
-                            if (quotedFile != null) break
-                        }
-                    }
-                }
-                // Fallback 1: check message_quoted_media.file_path directly on the reply row
-                if (quotedFile == null) {
-                    quotedFile = queryQuotedMediaPathOnDisk(db, messageRowId)
-                }
-                // Fallback 2: if older media isn't on disk anymore or wasn't auto-downloaded, download & decrypt via MMS media_key!
-                if (quotedFile == null && originalRowId > 0L) {
-                    quotedFile = downloadAndDecryptFromTable(db, "message_media", originalRowId, quotedType)
-                }
-                if (quotedFile == null) {
-                    quotedFile = downloadAndDecryptFromTable(db, "message_quoted_media", messageRowId, quotedType)
-                }
-                // Fallback 3: ask Baileys cache if available
-                if (quotedFile == null && !quotedKeyId.isNullOrBlank()) {
-                    val dlBytes = SoundBotClient.downloadMediaByKey(quotedKeyId!!)
-                    if (dlBytes != null && dlBytes.isNotEmpty()) {
-                        val ext = when (quotedType) {
-                            2 -> "opus"
-                            3 -> "mp4"
-                            13 -> "gif"
-                            else -> "jpg"
-                        }
-                        val cacheOut = File(File(Utils.application.cacheDir, "sticker_bot").apply { mkdirs() }, "q_${System.currentTimeMillis()}.$ext")
-                        cacheOut.writeBytes(dlBytes)
-                        quotedFile = cacheOut
+        val quoteAttempts = if (messageType == 0) 10 else 3
+        for (qTry in 1..quoteAttempts) {
+            runCatching {
+                db.rawQuery(
+                    "SELECT key_id, message_type FROM message_quoted WHERE message_row_id = ? LIMIT 1",
+                    arrayOf(messageRowId.toString())
+                ).use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        quotedKeyId = if (cursor.isNull(0)) null else cursor.getString(0)
+                        if (!cursor.isNull(1)) quotedType = cursor.getInt(1)
                     }
                 }
             }
+            if (!quotedKeyId.isNullOrBlank()) break
+            if (qTry < quoteAttempts) Thread.sleep(250L)
+        }
 
-        // Case A: Own message has visual media (photo/video with caption /fig or /figsom)
+        if (!quotedKeyId.isNullOrBlank()) {
+            runCatching {
+                db.rawQuery(
+                    "SELECT _id, message_type FROM message WHERE key_id = ? ORDER BY _id DESC LIMIT 1",
+                    arrayOf(quotedKeyId)
+                ).use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        quotedOriginalRowId = cursor.getLong(0)
+                        quotedType = cursor.getInt(1)
+                    }
+                }
+            }
+            if (quotedOriginalRowId > 0L) {
+                quotedFile = resolveSingleRowMediaFile(db, quotedOriginalRowId, quotedType, allowCdnDownload = false)
+            }
+            if (quotedFile == null) {
+                quotedFile = queryQuotedMediaPathOnDisk(db, messageRowId)
+            }
+            if (quotedFile == null && quotedOriginalRowId > 0L) {
+                quotedFile = downloadAndDecryptFromTable(db, "message_media", quotedOriginalRowId, quotedType)
+            }
+            if (quotedFile == null) {
+                quotedFile = downloadAndDecryptFromTable(db, "message_quoted_media", messageRowId, quotedType)
+            }
+            if (quotedFile == null && !quotedKeyId.isNullOrBlank()) {
+                val dlBytes = SoundBotClient.downloadMediaByKey(quotedKeyId!!)
+                if (dlBytes != null && dlBytes.isNotEmpty()) {
+                    val ext = when (quotedType) {
+                        2 -> "opus"
+                        3 -> "mp4"
+                        13 -> "gif"
+                        else -> "jpg"
+                    }
+                    val cacheOut = File(
+                        File(Utils.application.cacheDir, "sticker_bot").apply { mkdirs() },
+                        "q_${System.currentTimeMillis()}.$ext"
+                    )
+                    cacheOut.writeBytes(dlBytes)
+                    quotedFile = cacheOut
+                }
+            }
+        }
+
+        // Case A: Own message has visual media (photo/video/album with caption /fig or /figsom)
         if (ownFile != null && !isAudioOnly(ownFile, messageType)) {
             val separateAudio = if (wantSound && quotedFile != null && isAudioCapable(quotedFile, quotedType)) {
                 quotedFile
             } else {
                 null
             }
-            return buildMediaPair(ownFile, messageType, separateAudio)
-        }
+            val result = ArrayList<ResolvedMediaPair>()
+            result.add(buildMediaPair(ownFile, messageType, separateAudio))
 
-        // Case B: Quoted message is visual media (replying to a photo/video/GIF with /fig or /figsom)
-        if (quotedFile != null && !isAudioOnly(quotedFile, quotedType)) {
-            val separateAudio = if (wantSound && ownFile != null && isAudioCapable(ownFile, messageType)) {
-                ownFile
-            } else {
-                null
+            // Give WhatsApp a moment to finish inserting any uncaptioned sibling rows of an outgoing album
+            Thread.sleep(650L)
+            val forwardSiblings = expandAlbumCluster(db, chatRowId, messageRowId, forwardOnly = true)
+            for (sib in forwardSiblings) {
+                if (sib.rowId == messageRowId) continue
+                val sibFile = resolveSingleRowMediaFile(db, sib.rowId, sib.messageType, allowCdnDownload = true)
+                if (sibFile != null && !isAudioOnly(sibFile, sib.messageType)) {
+                    result.add(buildMediaPair(sibFile, sib.messageType, separateAudio))
+                }
             }
-            return buildMediaPair(quotedFile, quotedType, separateAudio)
+            return result
         }
 
-        // Case C: Quoted message is an audio/voice note (e.g. replying to an audio with /figsom after sending an image)
+        // Case B: Quoted message is visual media or an Album bubble!
+        // When swiping an Album bubble in chat, WhatsApp always quotes the FIRST row of the album cluster.
+        if (!quotedKeyId.isNullOrBlank() && (quotedFile != null || quotedOriginalRowId > 0L)) {
+            val isQuotedAudio = quotedFile != null && isAudioOnly(quotedFile, quotedType)
+            if (!isQuotedAudio) {
+                val separateAudio = if (wantSound && ownFile != null && isAudioCapable(ownFile, messageType)) {
+                    ownFile
+                } else {
+                    null
+                }
+                if (quotedOriginalRowId > 0L && chatRowId > 0L) {
+                    val cluster = expandAlbumCluster(db, chatRowId, quotedOriginalRowId, forwardOnly = false)
+                    // If the user swiped the Album bubble in chat, quotedOriginalRowId is the 1st item of a multi-item cluster
+                    if (cluster.size >= 2 && cluster.first().rowId == quotedOriginalRowId) {
+                        val batch = ArrayList<ResolvedMediaPair>(cluster.size)
+                        for (item in cluster) {
+                            val itemFile = if (item.rowId == quotedOriginalRowId && quotedFile != null) {
+                                quotedFile
+                            } else {
+                                resolveSingleRowMediaFile(db, item.rowId, item.messageType, allowCdnDownload = true)
+                            }
+                            if (itemFile != null && !isAudioOnly(itemFile, item.messageType)) {
+                                batch.add(buildMediaPair(itemFile, item.messageType, separateAudio))
+                            }
+                        }
+                        if (batch.isNotEmpty()) return batch
+                    }
+                }
+                if (quotedFile != null) {
+                    return listOf(buildMediaPair(quotedFile, quotedType, separateAudio))
+                }
+            }
+        }
+
+        // Case C: Quoted message is an audio/voice note (e.g. replying to an audio with /figsom after sending an image/album)
         if (wantSound && quotedFile != null && isAudioOnly(quotedFile, quotedType)) {
-            val recentVisual = findRecentVisualInChat(db, chatRowId, messageRowId)
-            if (recentVisual != null) {
-                return buildMediaPair(recentVisual.first, recentVisual.second, quotedFile)
+            val recentCluster = findRecentVisualClusterInChat(db, chatRowId, messageRowId)
+            if (recentCluster.isNotEmpty()) {
+                return recentCluster.map { buildMediaPair(it.first, it.second, quotedFile) }
             }
         }
 
-        // Case D: Follow-up command sent right after an image/video/GIF in the same chat (within 3 minutes)
-        val recentVisual = findRecentVisualInChat(db, chatRowId, messageRowId)
-        if (recentVisual != null) {
-            return buildMediaPair(recentVisual.first, recentVisual.second, null)
+        // Case D: Follow-up command sent right after an image/video/GIF/Album in the same chat (within 3 minutes)
+        val recentCluster = findRecentVisualClusterInChat(db, chatRowId, messageRowId)
+        if (recentCluster.isNotEmpty()) {
+            return recentCluster.map { buildMediaPair(it.first, it.second, null) }
         }
 
-        return null
+        return emptyList()
     }
 
-    private fun findRecentVisualInChat(
+    private fun resolveSingleRowMediaFile(
+        db: SQLiteDatabase,
+        rowId: Long,
+        mediaTypeHint: Int,
+        allowCdnDownload: Boolean
+    ): File? {
+        var file = queryMediaPathByRowId(db, rowId)
+        if (file == null) {
+            for (attempt in 1..14) {
+                Thread.sleep(300L)
+                file = queryMediaPathByRowId(db, rowId)
+                if (file != null) break
+            }
+        }
+        if (file == null && allowCdnDownload) {
+            file = downloadAndDecryptFromTable(db, "message_media", rowId, mediaTypeHint)
+        }
+        return file
+    }
+
+    /**
+     * Finds all contiguous media rows belonging to the same WhatsApp Album / multi-send batch around [anchorRowId].
+     */
+    private fun expandAlbumCluster(
+        db: SQLiteDatabase,
+        chatRowId: Long,
+        anchorRowId: Long,
+        forwardOnly: Boolean
+    ): List<AlbumRowMeta> {
+        if (!db.isOpen || chatRowId <= 0L || anchorRowId <= 0L) return emptyList()
+        val minId = if (forwardOnly) anchorRowId else (anchorRowId - 35L).coerceAtLeast(1L)
+        val maxId = anchorRowId + 35L
+        val rows = queryAlbumWindowRows(db, chatRowId, minId, maxId)
+        val anchorIdx = rows.indexOfFirst { it.rowId == anchorRowId }
+        if (anchorIdx < 0) return emptyList()
+
+        val anchor = rows[anchorIdx]
+        if (anchor.messageType !in setOf(1, 3, 13)) return emptyList()
+        // In WhatsApp, standalone captioned messages don't group with earlier rows (unless anchor itself is an outgoing captioned batch)
+        if (!forwardOnly && anchor.text.isNotBlank()) {
+            return listOf(anchor)
+        }
+
+        var startIdx = anchorIdx
+        if (!forwardOnly) {
+            while (startIdx > 0) {
+                val prev = rows[startIdx - 1]
+                val curr = rows[startIdx]
+                if (!areAlbumSiblings(anchor, prev, curr)) break
+                startIdx--
+            }
+        }
+
+        var endIdx = anchorIdx
+        while (endIdx + 1 < rows.size && (endIdx - startIdx + 1) < MAX_ALBUM_ITEMS) {
+            val curr = rows[endIdx]
+            val next = rows[endIdx + 1]
+            if (!areAlbumSiblings(anchor, curr, next)) break
+            endIdx++
+        }
+
+        return rows.subList(startIdx, endIdx + 1)
+    }
+
+    private fun areAlbumSiblings(
+        anchor: AlbumRowMeta,
+        earlier: AlbumRowMeta,
+        later: AlbumRowMeta
+    ): Boolean {
+        if (earlier.messageType !in setOf(1, 3, 13) || later.messageType !in setOf(1, 3, 13)) return false
+        if (earlier.fromMe != anchor.fromMe || later.fromMe != anchor.fromMe) return false
+        if (anchor.senderJidRowId != -1L &&
+            (earlier.senderJidRowId != anchor.senderJidRowId || later.senderJidRowId != anchor.senderJidRowId)
+        ) {
+            return false
+        }
+        // Subsequent items of an album never have separate text captions
+        if (later.rowId != anchor.rowId && later.text.isNotBlank()) return false
+        if (earlier.rowId != anchor.rowId && earlier.text.isNotBlank()) return false
+        return abs(later.timestamp - earlier.timestamp) <= 8_000L
+    }
+
+    private fun queryAlbumWindowRows(
+        db: SQLiteDatabase,
+        chatRowId: Long,
+        minId: Long,
+        maxId: Long
+    ): List<AlbumRowMeta> {
+        val out = ArrayList<AlbumRowMeta>(24)
+        val args = arrayOf(chatRowId.toString(), minId.toString(), maxId.toString())
+        val queriedWithSender = runCatching {
+            db.rawQuery(
+                "SELECT _id, message_type, from_me, timestamp, COALESCE(sender_jid_row_id, -1), text_data " +
+                    "FROM message WHERE chat_row_id = ? AND _id BETWEEN ? AND ? ORDER BY _id ASC",
+                args
+            ).use { c ->
+                while (c.moveToNext()) {
+                    out.add(
+                        AlbumRowMeta(
+                            rowId = c.getLong(0),
+                            messageType = c.getInt(1),
+                            fromMe = c.getInt(2),
+                            timestamp = c.getLong(3),
+                            senderJidRowId = c.getLong(4),
+                            text = if (c.isNull(5)) "" else c.getString(5).orEmpty().trim()
+                        )
+                    )
+                }
+            }
+            true
+        }.getOrDefault(false)
+
+        if (!queriedWithSender) {
+            out.clear()
+            runCatching {
+                db.rawQuery(
+                    "SELECT _id, message_type, from_me, timestamp, text_data " +
+                        "FROM message WHERE chat_row_id = ? AND _id BETWEEN ? AND ? ORDER BY _id ASC",
+                    args
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        out.add(
+                            AlbumRowMeta(
+                                rowId = c.getLong(0),
+                                messageType = c.getInt(1),
+                                fromMe = c.getInt(2),
+                                timestamp = c.getLong(3),
+                                senderJidRowId = -1L,
+                                text = if (c.isNull(4)) "" else c.getString(4).orEmpty().trim()
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun findRecentVisualClusterInChat(
         db: SQLiteDatabase,
         chatRowId: Long,
         beforeRowId: Long
-    ): Pair<File, Int>? {
-        if (chatRowId <= 0L) return null
+    ): List<Pair<File, Int>> {
+        if (chatRowId <= 0L) return emptyList()
         val minTimestamp = System.currentTimeMillis() - 180_000L
         var recentRowId = -1L
         var recentType = 0
@@ -1530,16 +1923,20 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 }
             }
         }
-        if (recentRowId <= 0L) return null
-        var file = queryMediaPathByRowId(db, recentRowId)
-        if (file == null) {
-            for (attempt in 1..10) {
-                Thread.sleep(400L)
-                file = queryMediaPathByRowId(db, recentRowId)
-                if (file != null) break
+        if (recentRowId <= 0L) return emptyList()
+
+        val cluster = expandAlbumCluster(db, chatRowId, recentRowId, forwardOnly = false)
+        if (cluster.size >= 2) {
+            val resolved = ArrayList<Pair<File, Int>>(cluster.size)
+            for (item in cluster) {
+                val f = resolveSingleRowMediaFile(db, item.rowId, item.messageType, allowCdnDownload = true)
+                if (f != null) resolved.add(Pair(f, item.messageType))
             }
+            if (resolved.isNotEmpty()) return resolved
         }
-        return if (file != null) Pair(file, recentType) else null
+
+        val singleFile = resolveSingleRowMediaFile(db, recentRowId, recentType, allowCdnDownload = true)
+        return if (singleFile != null) listOf(Pair(singleFile, recentType)) else emptyList()
     }
 
     private fun buildMediaPair(
@@ -1881,6 +2278,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         private const val MEDIA_TYPE_STICKER = 20
         private const val AUDIO_ORIGIN_VOICE_NOTE = 1
         private const val MAX_INPUT_FILE_BYTES = 16L * 1024L * 1024L
+        private const val MAX_ALBUM_ITEMS = 20
 
         private val TIME_RANGE_REGEX =
             Regex("^(\\d+(?::\\d{1,2})?(?:\\.\\d+)?)s?-(\\d+(?::\\d{1,2})?(?:\\.\\d+)?)s?$", RegexOption.IGNORE_CASE)
@@ -1927,25 +2325,25 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         private val LIMITS_MESSAGE = """
             🤖 *WA-NI-ULTRA — Comandos e Limites*
             
-            🖼️ */fig* — Figurinha de Foto, Vídeo ou GIF (sem som)
-            • Envie na legenda da mídia, respondendo a ela ou logo após enviar.
-            • Modos opcionais: _cortar_ (padrão), _inteiro_ (sem cortar), _esticar_, _redondo_
+            🖼️ */fig* — Figurinha de Foto, Vídeo, GIF ou Álbum (sem som)
+            • Envie na legenda, respondendo à mídia/álbum ou logo após enviar.
+            • Modos opcionais: _cortar_ (padrão 512×512), _inteiro_ (sem cortar), _esticar_, _redondo_
             • Trecho opcional: _/fig 2-7_ (do 2s ao 7s) ou _/fig 5s_
             • Legenda opcional: _/fig redondo amarelo bom dia_
             
             🔊 */figsom* — Figurinha com Áudio
-            • Envie ou responda a um *vídeo* com */figsom* (inclusive vídeos antigos da conversa!).
+            • Envie ou responda a um *vídeo* ou *álbum* com */figsom* (inclusive vídeos antigos!).
             • Ou envie uma *foto/vídeo* com */figsom* respondendo a um *áudio*.
             • Opções: _/figsom 2-10_, _/figsom parada_ (vídeo vira fig parada com até 10s de som), _/figsom longo_ (até 15s animada / 20s parada).
+            • Dica rápida: segure em cima de qualquer mídia (ou dentro de um álbum) para usar os botões *Figurinha* e *Fig. c/ Som*!
             
-            📏 */limites* — Limites de Imagem, Vídeo e Áudio:
-            • *Foto (estática):* 512×512 px · máx. *100 KB*
-            • *Vídeo / GIF (/fig):* até *10s* · WebP até *500 KB* · arquivo de entrada até *16 MB*
-            • *Áudio na figurinha (/figsom):*
-              - Animada (vídeo): até *10s* de som sincronizado (ou *15s* experimental com _/figsom longo_)
-              - Parada (foto ou _/figsom parada_): até *10s* de som (ou *20s* com _/figsom parada longo_)
-              - Formato: Ogg/Opus mono 48 kHz (máx. *256 KB*)
-              - _GIFs do WhatsApp não possuem faixa de áudio._
+            📏 */limites* — Limites Reais do WhatsApp:
+            • *Foto (estática):* recorte 512×512 px · máx. *100 KB*
+            • *Vídeo / GIF (.webp animado):* recorte 512×512 px · até *10s* (até 18 FPS / q=90 adaptativo) · máx. *500 KB* (entrada até *16 MB*)
+            • *Áudio embutido (.opus separado do WebP):*
+              - Animada (vídeo): até *10s* sincronizados (ou *15s* com _/figsom longo_)
+              - Parada (foto ou _/figsom parada_): até *10s* (ou *20s* com _/figsom parada longo_)
+              - Formato: Ogg/Opus 48 kHz 64 kbps VBR · limite próprio de *256 KB* (não desconta dos 500 KB da imagem!)
         """.trimIndent()
     }
 }

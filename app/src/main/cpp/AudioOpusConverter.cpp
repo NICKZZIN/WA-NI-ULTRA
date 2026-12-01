@@ -19,10 +19,10 @@ Java_com_wmods_wppenhacer_xposed_utils_AudioOpusConverter_nativeInitOpusEncoder(
         return 0;
     }
     
-    // Match WhatsApp & kuebot voice-note Opus settings (32 kbps VBR VoIP, keeps up to 20s well under 256 KB)
-    ope_encoder_ctl(enc, OPUS_SET_BITRATE(32000));
+    // High-fidelity 64 kbps VBR Opus audio (matches whatsapp-figurinhas-com-som; 10s is ~80 KB << 256 KB WhatsApp audio cap)
+    ope_encoder_ctl(enc, OPUS_SET_BITRATE(64000));
     ope_encoder_ctl(enc, OPUS_SET_VBR(1));
-    ope_encoder_ctl(enc, OPUS_SET_APPLICATION(OPUS_APPLICATION_VOIP));
+    ope_encoder_ctl(enc, OPUS_SET_APPLICATION(OPUS_APPLICATION_AUDIO));
     
     return reinterpret_cast<jlong>(enc);
 }

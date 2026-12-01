@@ -4,23 +4,33 @@ import android.app.Activity
 import android.content.SharedPreferences
 import android.content.res.ColorStateList
 import android.graphics.Color
+import android.os.SystemClock
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
+import android.widget.AdapterView
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.PopupWindow
-import android.widget.ScrollView
 import androidx.annotation.DrawableRes
 import androidx.core.view.children
 import com.google.android.material.button.MaterialButton
 import com.highcapable.kavaref.KavaRef.Companion.resolve
 import com.highcapable.yukihookapi.extension.kavaref.hookAll
 import com.wmods.wppenhacer.xposed.core.Feature
+import com.wmods.wppenhacer.xposed.core.ViewHookDispatcher
 import com.wmods.wppenhacer.xposed.core.WppCore
 import com.wmods.wppenhacer.xposed.core.components.FMessageWpp
 import com.wmods.wppenhacer.xposed.core.devkit.Unobfuscator
 import com.wmods.wppenhacer.xposed.utils.DesignUtils
 import com.wmods.wppenhacer.xposed.utils.ModuleContextWrapper
+import com.wmods.wppenhacer.xposed.utils.ReflectionUtils
 import com.wmods.wppenhacer.xposed.utils.Utils
+import java.lang.ref.WeakReference
+import java.util.LinkedHashMap
 import java.util.concurrent.CopyOnWriteArraySet
+import kotlin.math.abs
 import com.google.android.material.R as MaterialR
 
 class ContextMenuActionProvider(
@@ -36,6 +46,14 @@ class ContextMenuActionProvider(
         ): ContextMenuAction?
     }
 
+    fun interface MultiProvider {
+        fun createActions(
+            activity: Activity,
+            dismissAction: () -> Unit,
+            fMessages: List<FMessageWpp>
+        ): List<ContextMenuAction>
+    }
+
     data class ContextMenuAction(
         val title: String,
         @param:DrawableRes val icon: Int = -1,
@@ -44,7 +62,21 @@ class ContextMenuActionProvider(
     )
 
     companion object {
+        private const val TAG_INJECTED = "wae_ctx_actions_injected"
+        private const val FIELD_POPUP_FMESSAGES = "wae_popup_fmessages"
+        private const val LONG_CLICK_WINDOW_MS = 3_500L
+
         private val providers = CopyOnWriteArraySet<Provider>()
+        private val multiProviders = CopyOnWriteArraySet<MultiProvider>()
+
+        @Volatile
+        private var lastLongClickTimeMs: Long = 0L
+
+        @Volatile
+        private var lastLongClickMessages: List<FMessageWpp> = emptyList()
+
+        @Volatile
+        private var lastLongClickViewRef: WeakReference<View>? = null
 
         fun register(provider: Provider) {
             providers += provider
@@ -53,94 +85,556 @@ class ContextMenuActionProvider(
         fun unregister(provider: Provider) {
             providers -= provider
         }
+
+        fun registerMulti(provider: MultiProvider) {
+            multiProviders += provider
+        }
+
+        fun unregisterMulti(provider: MultiProvider) {
+            multiProviders -= provider
+        }
+
+        private fun hasAnyProviders(): Boolean =
+            providers.isNotEmpty() || multiProviders.isNotEmpty()
     }
 
     override fun doHook() {
-        val popupWindowMessage = Unobfuscator.loadPopupWindowMessageClass(classLoader)
-        popupWindowMessage.resolve().constructor { }.hookAll {
-            after {
-                if (providers.isEmpty()) return@after
-                val activity = WppCore.getCurrentActivity() ?: run {
-                    return@after
-                }
-                val mainPopupWindow = instance as PopupWindow
-                val viewGroup = mainPopupWindow.contentView as ViewGroup
-
-                val fMessageObj = args.filterIsInstance(FMessageWpp.TYPE).first()
-                val fMessage = FMessageWpp(fMessageObj)
-
-                val layout =
-                    viewGroup.findViewById<LinearLayout>(Utils.getID("reactions_tray_layout", "id"))
-                layout.orientation = LinearLayout.VERTICAL
-                val parentItems = layout.children.toList()
-                layout.removeAllViews()
-                val newLLContainer = LinearLayout(viewGroup.context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    parentItems.forEach {
-                        addView(it)
+        // 1. Track the exact row/item long-pressed by the user (works in Conversation, Album bubbles, and MediaAlbumActivity!)
+        runCatching {
+            View::class.java.resolve().method {
+                name = "performLongClick"
+            }.hookAll {
+                before {
+                    if (!hasAnyProviders()) return@before
+                    val v = instance as? View ?: return@before
+                    val extracted = extractFMessagesFromViewHierarchy(v)
+                    if (extracted.isNotEmpty()) {
+                        lastLongClickTimeMs = SystemClock.uptimeMillis()
+                        lastLongClickMessages = extracted
+                        lastLongClickViewRef = WeakReference(v)
                     }
                 }
-                layout.addView(newLLContainer)
-                val buttonLayout = LinearLayout(viewGroup.context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    )
+            }
+            View::class.java.resolve().method {
+                name = "performHapticFeedback"
+            }.hookAll {
+                before {
+                    if (!hasAnyProviders()) return@before
+                    val v = instance as? View ?: return@before
+                    val extracted = extractFMessagesFromViewHierarchy(v)
+                    if (extracted.isNotEmpty()) {
+                        lastLongClickTimeMs = SystemClock.uptimeMillis()
+                        lastLongClickMessages = extracted
+                        lastLongClickViewRef = WeakReference(v)
+                    }
                 }
-                val scrollView = ScrollView(viewGroup.context).apply {
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    )
-                    addView(buttonLayout)
-                }
-                layout.addView(scrollView)
+            }
+        }.onFailure { logDebug(it) }
 
-                for (provider in providers) {
-                    try {
-                        val action =
-                            provider.createAction(activity, mainPopupWindow, fMessage) ?: continue
-                        val button = buildActionPill(
-                            activity = activity,
-                            action = action,
-                            onActionClick = {
-                                if (action.autoDismiss) {
-                                    runCatching { mainPopupWindow.dismiss() }
-                                }
-                                action.onClick()
-                            }
+        // 2. Hook standard Conversation PopupWindowMessage constructor
+        runCatching {
+            val popupWindowMessage = Unobfuscator.loadPopupWindowMessageClass(classLoader)
+            popupWindowMessage.resolve().constructor { }.hookAll {
+                after {
+                    if (!hasAnyProviders()) return@after
+                    val mainPopupWindow = instance as? PopupWindow ?: return@after
+                    val extracted = resolveFMessagesForPopup(mainPopupWindow, args)
+                    if (extracted.isNotEmpty()) {
+                        ReflectionUtils.setAdditionalInstanceField(
+                            mainPopupWindow,
+                            FIELD_POPUP_FMESSAGES,
+                            extracted
                         )
-                        buttonLayout.addView(button)
-                    } catch (e: Exception) {
-                        logDebug(e)
+                    }
+                    val activity = WppCore.getCurrentActivity() ?: return@after
+                    val viewGroup = mainPopupWindow.contentView as? ViewGroup ?: return@after
+                    if (extracted.isNotEmpty()) {
+                        injectIntoReactionsTray(
+                            activity = activity,
+                            rootView = viewGroup,
+                            popupWindow = mainPopupWindow,
+                            fMessages = extracted
+                        ) {
+                            runCatching { mainPopupWindow.dismiss() }
+                        }
+                    }
+                }
+            }
+        }.onFailure { logDebug(it) }
+
+        // 3. Hook ALL PopupWindows when shown (covers ReactionsTrayPopupWindow inside MediaAlbumActivity & Album bubbles!)
+        runCatching {
+            PopupWindow::class.java.resolve().method {
+                name = "showAtLocation"
+            }.hookAll {
+                after {
+                    handlePopupShown(instance as? PopupWindow, args)
+                }
+            }
+            PopupWindow::class.java.resolve().method {
+                name = "showAsDropDown"
+            }.hookAll {
+                after {
+                    handlePopupShown(instance as? PopupWindow, args)
+                }
+            }
+        }.onFailure { logDebug(it) }
+
+        // 4. Fallback for non-PopupWindow reaction trays (e.g. CoordinatorLayout/Dialog overlay inside Album viewer)
+        val reactionsTrayId = Utils.getID("reactions_tray_layout", "id")
+        if (reactionsTrayId != 0) {
+            ViewHookDispatcher.onAttachedToWindow(this) { view ->
+                if (view.id != reactionsTrayId || !hasAnyProviders()) return@onAttachedToWindow
+                view.post {
+                    if (view !is ViewGroup) return@post
+                    if (view.findViewWithTag<View>(TAG_INJECTED) != null) return@post
+                    val activity = WppCore.getCurrentActivity() ?: return@post
+                    val fMessages = resolveRecentOrActivityFMessages(activity, view)
+                    if (fMessages.isEmpty()) return@post
+                    injectIntoReactionsTray(
+                        activity = activity,
+                        rootView = view,
+                        popupWindow = null,
+                        fMessages = fMessages
+                    ) {
+                        runCatching { view.visibility = View.GONE }
                     }
                 }
             }
         }
+    }
+
+    private fun handlePopupShown(popup: PopupWindow?, showArgs: Array<Any?>) {
+        if (popup == null || !hasAnyProviders()) return
+        val contentView = popup.contentView as? ViewGroup ?: return
+        val trayId = Utils.getID("reactions_tray_layout", "id")
+        if (trayId == 0) return
+        val tray = if (contentView.id == trayId) {
+            contentView
+        } else {
+            contentView.findViewById<ViewGroup>(trayId)
+        } ?: return
+
+        if (tray.findViewWithTag<View>(TAG_INJECTED) != null) return
+        val activity = WppCore.getCurrentActivity() ?: return
+        val fMessages = resolveFMessagesForPopup(popup, showArgs)
+        if (fMessages.isEmpty()) return
+
+        injectIntoReactionsTray(
+            activity = activity,
+            rootView = contentView,
+            popupWindow = popup,
+            fMessages = fMessages
+        ) {
+            runCatching { popup.dismiss() }
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun resolveFMessagesForPopup(
+        popup: PopupWindow,
+        hookArgs: Array<Any?>
+    ): List<FMessageWpp> {
+        val cached = ReflectionUtils.getAdditionalInstanceField(
+            popup,
+            FIELD_POPUP_FMESSAGES
+        ) as? List<FMessageWpp>
+        if (!cached.isNullOrEmpty()) return mergeWithRecentAlbumIfApplicable(cached)
+
+        val found = LinkedHashMap<String, FMessageWpp>()
+
+        // Check constructor / showAtLocation / showAsDropDown arguments
+        for (arg in hookArgs) {
+            if (arg == null) continue
+            extractFMessagesFromObject(arg, found, 0)
+            if (arg is View && found.isEmpty()) {
+                for (fm in extractFMessagesFromViewHierarchy(arg)) {
+                    putFMessage(found, fm)
+                }
+            }
+        }
+
+        // Check fields of the PopupWindow subclass itself
+        if (found.isEmpty()) {
+            extractFMessagesFromHolderFields(popup, found)
+        }
+
+        // Check recent long-clicked view (within 3.5s) — crucial for ReactionsTrayPopupWindow in MediaAlbumActivity!
+        if (found.isEmpty()) {
+            val ageMs = SystemClock.uptimeMillis() - lastLongClickTimeMs
+            if (ageMs in 0L..LONG_CLICK_WINDOW_MS && lastLongClickMessages.isNotEmpty()) {
+                for (fm in lastLongClickMessages) {
+                    putFMessage(found, fm)
+                }
+            }
+        }
+
+        // Fallback: inspect current Activity selected message fields
+        if (found.isEmpty()) {
+            WppCore.getCurrentActivity()?.let { act ->
+                for (fm in extractSelectedFMessagesFromActivity(act)) {
+                    putFMessage(found, fm)
+                }
+            }
+        }
+
+        return mergeWithRecentAlbumIfApplicable(found.values.toList())
+    }
+
+    private fun resolveRecentOrActivityFMessages(
+        activity: Activity,
+        trayView: View
+    ): List<FMessageWpp> {
+        val ageMs = SystemClock.uptimeMillis() - lastLongClickTimeMs
+        if (ageMs in 0L..LONG_CLICK_WINDOW_MS && lastLongClickMessages.isNotEmpty()) {
+            return lastLongClickMessages
+        }
+        val fromHierarchy = extractFMessagesFromViewHierarchy(trayView)
+        if (fromHierarchy.isNotEmpty()) return fromHierarchy
+        return extractSelectedFMessagesFromActivity(activity)
+    }
+
+    /**
+     * If the user long-pressed an Album bubble in Conversation (`lastLongClickMessages.size > 1`),
+     * and the PopupWindow only stored the anchor FMessage of that album, preserve the full album list.
+     * Inside `MediaAlbumActivity`, each item row only has 1 FMessage, so `lastLongClickMessages.size == 1`
+     * and only that single clicked media item is used.
+     */
+    private fun mergeWithRecentAlbumIfApplicable(resolved: List<FMessageWpp>): List<FMessageWpp> {
+        if (resolved.size == 1) {
+            val ageMs = SystemClock.uptimeMillis() - lastLongClickTimeMs
+            val recent = lastLongClickMessages
+            if (ageMs in 0L..LONG_CLICK_WINDOW_MS && recent.size > 1) {
+                val anchorId = resolved[0].key.messageID
+                if (anchorId.isNotBlank() && recent.any { it.key.messageID == anchorId }) {
+                    return recent
+                }
+            }
+        }
+        return resolved
+    }
+
+    private fun injectIntoReactionsTray(
+        activity: Activity,
+        rootView: ViewGroup,
+        popupWindow: PopupWindow?,
+        fMessages: List<FMessageWpp>,
+        dismissAction: () -> Unit
+    ) {
+        if (fMessages.isEmpty()) return
+        val trayId = Utils.getID("reactions_tray_layout", "id")
+        if (trayId == 0) return
+        val layout = (if (rootView.id == trayId) rootView else rootView.findViewById<View>(trayId))
+            as? LinearLayout ?: return
+        if (layout.findViewWithTag<View>(TAG_INJECTED) != null) return
+
+        val collectedActions = ArrayList<ContextMenuAction>(4)
+        for (mp in multiProviders) {
+            try {
+                collectedActions.addAll(mp.createActions(activity, dismissAction, fMessages))
+            } catch (e: Exception) {
+                logDebug(e)
+            }
+        }
+        val primaryFMessage = fMessages.first()
+        val effectivePopup = popupWindow ?: PopupWindow(activity)
+        for (provider in providers) {
+            try {
+                val action = provider.createAction(activity, effectivePopup, primaryFMessage) ?: continue
+                collectedActions.add(action)
+            } catch (e: Exception) {
+                logDebug(e)
+            }
+        }
+
+        if (collectedActions.isEmpty()) return
+
+        // Ensure neither the reactions container nor the PopupWindow clips our second row vertically
+        layout.layoutParams?.let { lp ->
+            if (lp.height > 0) lp.height = ViewGroup.LayoutParams.WRAP_CONTENT
+        }
+        var parentCursor = layout.parent
+        var hops = 0
+        while (parentCursor is View && hops < 4) {
+            parentCursor.layoutParams?.let { lp ->
+                if (lp.height > 0) lp.height = ViewGroup.LayoutParams.WRAP_CONTENT
+            }
+            parentCursor = parentCursor.parent
+            hops++
+        }
+        if (popupWindow != null && popupWindow.height > 0) {
+            popupWindow.height = ViewGroup.LayoutParams.WRAP_CONTENT
+        }
+
+        val parentItems = layout.children.toList()
+        layout.removeAllViews()
+        layout.orientation = LinearLayout.VERTICAL
+
+        val emojiRow = LinearLayout(layout.context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            parentItems.forEach { child ->
+                addView(child)
+            }
+        }
+        layout.addView(emojiRow)
+
+        val buttonLayout = LinearLayout(layout.context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setPadding(
+                Utils.dipToPixels(8f),
+                Utils.dipToPixels(2f),
+                Utils.dipToPixels(8f),
+                Utils.dipToPixels(6f)
+            )
+        }
+
+        for ((idx, action) in collectedActions.withIndex()) {
+            val button = buildActionPill(
+                activity = activity,
+                action = action,
+                addEndMargin = idx < collectedActions.lastIndex,
+                onActionClick = {
+                    if (action.autoDismiss) {
+                        dismissAction()
+                    }
+                    action.onClick()
+                }
+            )
+            buttonLayout.addView(button)
+        }
+
+        val horizontalScroll = HorizontalScrollView(layout.context).apply {
+            tag = TAG_INJECTED
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            addView(buttonLayout)
+        }
+        layout.addView(horizontalScroll)
     }
 
     private fun buildActionPill(
         activity: Activity,
         action: ContextMenuAction,
+        addEndMargin: Boolean,
         onActionClick: () -> Unit
     ): MaterialButton {
         val ctx = ModuleContextWrapper(activity)
         val textColor = DesignUtils.getPrimaryTextColor()
         val strokeColor =
-            Color.argb(80, Color.red(textColor), Color.green(textColor), Color.blue(textColor))
+            Color.argb(90, Color.red(textColor), Color.green(textColor), Color.blue(textColor))
         return MaterialButton(
             ctx, null, MaterialR.attr.materialButtonOutlinedStyle
         ).apply {
             text = action.title
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            minHeight = 0
+            minimumHeight = 0
+            minWidth = 0
+            minimumWidth = 0
+            insetTop = 0
+            insetBottom = 0
+            setPadding(
+                Utils.dipToPixels(11f),
+                Utils.dipToPixels(5f),
+                Utils.dipToPixels(11f),
+                Utils.dipToPixels(5f)
+            )
             if (action.icon != -1) {
                 setIconResource(action.icon)
+                iconSize = Utils.dipToPixels(16f)
+                iconPadding = Utils.dipToPixels(5f)
+                iconTint = ColorStateList.valueOf(textColor)
             }
             setTextColor(textColor)
             setStrokeColor(ColorStateList.valueOf(strokeColor))
             cornerRadius = Utils.dipToPixels(50f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                if (addEndMargin) {
+                    marginEnd = Utils.dipToPixels(6f)
+                }
+            }
             setOnClickListener { onActionClick() }
         }
+    }
+
+    private fun extractFMessagesFromViewHierarchy(startView: View?): List<FMessageWpp> {
+        val collected = LinkedHashMap<String, FMessageWpp>()
+        var cur: Any? = startView
+        var hops = 0
+        while (cur is View && hops < 10) {
+            val clsName = cur.javaClass.name
+            if (cur is AdapterView<*> ||
+                clsName.contains("RecyclerView") ||
+                clsName.contains("ViewPager") ||
+                cur.id == android.R.id.content
+            ) {
+                break
+            }
+
+            // 1. Try standard getFMessage() method on row views (ConversationRow / MediaAlbum row)
+            runCatching {
+                val obj = ReflectionUtils.callMethod(cur, "getFMessage")
+                if (obj != null && FMessageWpp.TYPE.isInstance(obj)) {
+                    putFMessage(collected, FMessageWpp(obj))
+                }
+            }
+
+            // 2. Try View tag (either FMessage or MessageKey)
+            cur.tag?.let { tagObj ->
+                if (FMessageWpp.TYPE.isInstance(tagObj)) {
+                    runCatching { putFMessage(collected, FMessageWpp(tagObj)) }
+                } else if (FMessageWpp.Key.TYPE.isInstance(tagObj)) {
+                    runCatching {
+                        FMessageWpp.Key(tagObj).fMessage?.let { putFMessage(collected, it) }
+                    }
+                }
+            }
+
+            // 3. Inspect row fields (captures Album's List<FMessage> on ConversationRowAlbum!)
+            extractFMessagesFromHolderFields(cur, collected, stopAtAndroidView = true)
+
+            cur = cur.parent
+            hops++
+        }
+        return collected.values.toList()
+    }
+
+    private fun extractSelectedFMessagesFromActivity(activity: Activity): List<FMessageWpp> {
+        val found = LinkedHashMap<String, FMessageWpp>()
+        extractFMessagesFromHolderFields(activity, found, stopAtAndroidView = false)
+        if (found.isNotEmpty()) return found.values.toList()
+
+        // Also check 1 level of WhatsApp delegate objects on the Activity (e.g. ConversationDelegate)
+        var cls: Class<*>? = activity.javaClass
+        while (cls != null && cls != Activity::class.java && cls != Any::class.java) {
+            for (field in cls.declaredFields) {
+                if (field.type.isPrimitive) continue
+                val typeName = field.type.name
+                if (typeName.startsWith("java.") || typeName.startsWith("android.") || typeName.startsWith("androidx.")) {
+                    continue
+                }
+                val delegate = runCatching {
+                    field.isAccessible = true
+                    field.get(activity)
+                }.getOrNull() ?: continue
+                extractFMessagesFromHolderFields(delegate, found, stopAtAndroidView = false)
+                if (found.isNotEmpty()) return found.values.toList()
+            }
+            cls = cls.superclass
+        }
+        return found.values.toList()
+    }
+
+    private fun extractFMessagesFromHolderFields(
+        holder: Any,
+        out: MutableMap<String, FMessageWpp>,
+        stopAtAndroidView: Boolean = false
+    ) {
+        var cls: Class<*>? = holder.javaClass
+        var depth = 0
+        while (cls != null && cls != Any::class.java && depth < 6) {
+            if (stopAtAndroidView && (cls == View::class.java || cls == ViewGroup::class.java)) {
+                break
+            }
+            val pkgName = cls.name
+            if (pkgName.startsWith("android.") || pkgName.startsWith("androidx.") || pkgName.startsWith("java.")) {
+                break
+            }
+            for (field in cls.declaredFields) {
+                val fType = field.type
+                if (fType.isPrimitive) continue
+                val mayHoldFMessage = FMessageWpp.TYPE.isAssignableFrom(fType) ||
+                    Collection::class.java.isAssignableFrom(fType) ||
+                    Map::class.java.isAssignableFrom(fType) ||
+                    fType.isArray
+                if (!mayHoldFMessage) continue
+                runCatching {
+                    field.isAccessible = true
+                    val value = field.get(holder)
+                    extractFMessagesFromObject(value, out, 1)
+                }
+            }
+            cls = cls.superclass
+            depth++
+        }
+    }
+
+    private fun extractFMessagesFromObject(
+        obj: Any?,
+        out: MutableMap<String, FMessageWpp>,
+        depth: Int
+    ) {
+        if (obj == null || depth > 2) return
+        if (FMessageWpp.TYPE.isInstance(obj)) {
+            runCatching { putFMessage(out, FMessageWpp(obj)) }
+            return
+        }
+        when (obj) {
+            is Collection<*> -> {
+                if (obj.isEmpty() || obj.size > 30) return
+                val nonNull = obj.filterNotNull()
+                if (nonNull.isEmpty() || !nonNull.all { FMessageWpp.TYPE.isInstance(it) }) return
+                val wrapped = nonNull.mapNotNull { runCatching { FMessageWpp(it) }.getOrNull() }
+                if (isCoherentAlbumOrSelection(wrapped)) {
+                    wrapped.forEach { putFMessage(out, it) }
+                }
+            }
+            is Array<*> -> {
+                if (obj.isEmpty() || obj.size > 30) return
+                val nonNull = obj.filterNotNull()
+                if (nonNull.isEmpty() || !nonNull.all { FMessageWpp.TYPE.isInstance(it) }) return
+                val wrapped = nonNull.mapNotNull { runCatching { FMessageWpp(it) }.getOrNull() }
+                if (isCoherentAlbumOrSelection(wrapped)) {
+                    wrapped.forEach { putFMessage(out, it) }
+                }
+            }
+            is Map<*, *> -> {
+                if (obj.isEmpty() || obj.size > 20) return
+                val values = obj.values.filterNotNull()
+                if (values.isNotEmpty() && values.all { FMessageWpp.TYPE.isInstance(it) }) {
+                    val wrapped = values.mapNotNull { runCatching { FMessageWpp(it) }.getOrNull() }
+                    if (isCoherentAlbumOrSelection(wrapped)) {
+                        wrapped.forEach { putFMessage(out, it) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun isCoherentAlbumOrSelection(items: List<FMessageWpp>): Boolean {
+        if (items.isEmpty()) return false
+        if (items.size == 1) return true
+        val firstTs = items.first().timeStamp
+        val lastTs = items.last().timeStamp
+        if (firstTs > 0L && lastTs > 0L && abs(lastTs - firstTs) > 300_000L) {
+            return false
+        }
+        return true
+    }
+
+    private fun putFMessage(out: MutableMap<String, FMessageWpp>, fm: FMessageWpp) {
+        val id = runCatching { fm.key.messageID }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: "row_${fm.rowId}_${System.identityHashCode(fm.getObject())}"
+        out.putIfAbsent(id, fm)
     }
 
     override fun getPluginName(): String = "ContextMenuActionProvider"

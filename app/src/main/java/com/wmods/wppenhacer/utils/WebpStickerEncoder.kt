@@ -37,15 +37,15 @@ import kotlin.math.roundToInt
 object WebpStickerEncoder {
 
     const val STICKER_SIZE = 512
-    const val MAX_STATIC_BYTES = 98_000
-    const val MAX_ANIMATED_BYTES = 490_000
+    const val MAX_STATIC_BYTES = 99_000
+    const val MAX_ANIMATED_BYTES = 496_000
     const val DEFAULT_ANIM_DURATION_MS = 10_000L
     const val MAX_ANIM_DURATION_MS = 10_000L
     const val DEFAULT_SOUND_ANIM_DURATION_MS = 10_000L
     const val MAX_SOUND_STILL_DURATION_MS = 10_000L
     const val MAX_SOUND_LONG_ANIM_DURATION_MS = 15_000L
     const val MAX_SOUND_LONG_STILL_DURATION_MS = 20_000L
-    private const val MAX_EXTRACTED_FRAMES = 105
+    private const val MAX_EXTRACTED_FRAMES = 120
 
     private data class AnimEncodingStep(
         val maxFps: Int,
@@ -53,14 +53,17 @@ object WebpStickerEncoder {
         val detailSize: Int
     )
 
-    // Smooth FPS ladder inspired by whatsapp-figurinhas-com-som & kuebot:
-    // preserves fluidity and keeps up to 10s animations reliably under 490 KB.
+    // High-definition adaptive ladder: tries near-lossless 512x512 @ 18fps (q=90) first so light/short
+    // videos keep original sharpness & smoothness, only stepping down when required by WhatsApp's 500 KB cap.
     private val ANIM_LADDER = arrayOf(
-        AnimEncodingStep(maxFps = 15, quality = 64, detailSize = 512),
-        AnimEncodingStep(maxFps = 15, quality = 46, detailSize = 512),
-        AnimEncodingStep(maxFps = 12, quality = 42, detailSize = 432),
-        AnimEncodingStep(maxFps = 12, quality = 32, detailSize = 360),
-        AnimEncodingStep(maxFps = 10, quality = 26, detailSize = 312),
+        AnimEncodingStep(maxFps = 18, quality = 90, detailSize = 512),
+        AnimEncodingStep(maxFps = 18, quality = 78, detailSize = 512),
+        AnimEncodingStep(maxFps = 16, quality = 66, detailSize = 512),
+        AnimEncodingStep(maxFps = 15, quality = 54, detailSize = 512),
+        AnimEncodingStep(maxFps = 14, quality = 44, detailSize = 512),
+        AnimEncodingStep(maxFps = 12, quality = 40, detailSize = 448),
+        AnimEncodingStep(maxFps = 12, quality = 32, detailSize = 384),
+        AnimEncodingStep(maxFps = 10, quality = 26, detailSize = 320),
         AnimEncodingStep(maxFps = 8, quality = 20, detailSize = 256),
         AnimEncodingStep(maxFps = 6, quality = 15, detailSize = 208)
     )
@@ -96,8 +99,6 @@ object WebpStickerEncoder {
         val bitmaps: List<Bitmap>,
         val totalDurationMs: Long
     )
-
-    private val QUALITY_STEPS = intArrayOf(74, 58, 44, 32, 22, 14)
 
     @JvmStatic
     @JvmOverloads
@@ -171,10 +172,10 @@ object WebpStickerEncoder {
         onLog: ((String) -> Unit)?
     ): EncodedSticker {
         try {
-            for (quality in intArrayOf(86, 74, 60, 44, 30, 20)) {
+            for (quality in intArrayOf(94, 86, 76, 64, 50, 36, 22)) {
                 val singleWebp = compressSingleWebp(framed, quality)
                 val withExif = injectWhatsAppExif(singleWebp, packName, author, soundSha256Base64)
-                if (withExif.size <= MAX_STATIC_BYTES || quality == 20) {
+                if (withExif.size <= MAX_STATIC_BYTES || quality == 22) {
                     onLog?.invoke("Figurinha estática pronta: ${withExif.size / 1024} KB (qualidade $quality)")
                     return EncodedSticker(
                         webpBytes = withExif,
@@ -189,6 +190,11 @@ object WebpStickerEncoder {
             runCatching { framed.recycle() }
         }
     }
+
+    private data class TimedBitmapFrame(
+        val bitmap: Bitmap,
+        var delayMs: Int
+    )
 
     @JvmStatic
     @JvmOverloads
@@ -225,41 +231,96 @@ object WebpStickerEncoder {
         try {
             val totalDurationMs = extracted.totalDurationMs.coerceAtLeast(300L)
             val sourceFps = (bitmaps.size * 1000.0 / totalDurationMs).coerceAtLeast(1.0)
+            val hasSourceAlpha = bitmaps.any { it.hasAlpha() }
 
-            for (stepIdx in ANIM_LADDER.indices) {
+            // Fast 3-frame sample estimator so heavy 10s videos jump directly near the optimal quality step
+            val startStepIdx = estimateStartingLadderStep(bitmaps, sourceFps)
+
+            for (stepIdx in startStepIdx until ANIM_LADDER.size) {
                 val step = ANIM_LADDER[stepIdx]
                 val effectiveFps = min(step.maxFps.toDouble(), sourceFps)
-                val picked = ArrayList<Bitmap>()
-                var k = 0
-                while (true) {
-                    val srcIdx = ((k * sourceFps) / effectiveFps).roundToInt()
-                    if (srcIdx >= bitmaps.size) break
-                    picked.add(bitmaps[srcIdx])
-                    k++
-                }
-                if (picked.size < 2 && bitmaps.size >= 2) {
-                    picked.clear()
-                    picked.add(bitmaps.first())
-                    picked.add(bitmaps.last())
-                }
+                val rawPicked = pickFramesAtFps(bitmaps, sourceFps, effectiveFps)
+                val timedFrames = deduplicateTimedFrames(rawPicked, totalDurationMs)
 
-                val framePayloads = ArrayList<FrameBitstream>(picked.size)
-                var anyAlpha = false
+                val framePayloads = ArrayList<AnmfFramePayload>(timedFrames.size)
+                var anyAlpha = hasSourceAlpha
+                val refPixels = if (!hasSourceAlpha) IntArray(STICKER_SIZE * STICKER_SIZE) else null
+                val curPixels = if (!hasSourceAlpha) IntArray(STICKER_SIZE * STICKER_SIZE) else null
+                val refCanvasBmp = if (!hasSourceAlpha) {
+                    Bitmap.createBitmap(STICKER_SIZE, STICKER_SIZE, Bitmap.Config.ARGB_8888)
+                } else {
+                    null
+                }
+                val refCanvas = refCanvasBmp?.let(::Canvas)
 
-                for (bmp in picked) {
-                    val workingBmp = if (step.detailSize < STICKER_SIZE) {
-                        downscaleAndRestore512(bmp, step.detailSize)
-                    } else {
-                        bmp
+                try {
+                    for (fIdx in timedFrames.indices) {
+                        val tf = timedFrames[fIdx]
+                        val workingBmp = if (step.detailSize < STICKER_SIZE) {
+                            downscaleAndRestore512(tf.bitmap, step.detailSize)
+                        } else {
+                            tf.bitmap
+                        }
+
+                        try {
+                            var subX = 0
+                            var subY = 0
+                            var subW = STICKER_SIZE
+                            var subH = STICKER_SIZE
+                            var cropBmp: Bitmap = workingBmp
+
+                            // Use WebP ANMF even-aligned sub-rectangle delta encoding on intermediate opaque frames
+                            if (!hasSourceAlpha && fIdx > 0 && (fIdx % 16) != 0 && refPixels != null && curPixels != null) {
+                                workingBmp.getPixels(curPixels, 0, STICKER_SIZE, 0, 0, STICKER_SIZE, STICKER_SIZE)
+                                val rect = computeChangedEvenRect(refPixels, curPixels)
+                                if (rect != null && rect[2] * rect[3] < (STICKER_SIZE * STICKER_SIZE * 82) / 100) {
+                                    subX = rect[0]
+                                    subY = rect[1]
+                                    subW = rect[2]
+                                    subH = rect[3]
+                                    cropBmp = Bitmap.createBitmap(workingBmp, subX, subY, subW, subH).apply {
+                                        setHasAlpha(false)
+                                    }
+                                }
+                            }
+
+                            try {
+                                val singleWebp = compressSingleWebp(cropBmp, step.quality)
+                                val bitstream = extractFrameBitstream(singleWebp) ?: continue
+                                if (bitstream.hasAlpha) anyAlpha = true
+
+                                // Update reference canvas from actual decoded lossy WebP so errors never accumulate
+                                if (refCanvas != null && refCanvasBmp != null && refPixels != null) {
+                                    val decodedSub = BitmapFactory.decodeByteArray(singleWebp, 0, singleWebp.size)
+                                    if (decodedSub != null) {
+                                        refCanvas.drawBitmap(decodedSub, subX.toFloat(), subY.toFloat(), null)
+                                        decodedSub.recycle()
+                                        refCanvasBmp.getPixels(refPixels, 0, STICKER_SIZE, 0, 0, STICKER_SIZE, STICKER_SIZE)
+                                    } else {
+                                        workingBmp.getPixels(refPixels, 0, STICKER_SIZE, 0, 0, STICKER_SIZE, STICKER_SIZE)
+                                    }
+                                }
+
+                                framePayloads.add(
+                                    AnmfFramePayload(
+                                        bytes = bitstream.bytes,
+                                        hasAlpha = bitstream.hasAlpha,
+                                        x = subX,
+                                        y = subY,
+                                        width = subW,
+                                        height = subH,
+                                        delayMs = tf.delayMs
+                                    )
+                                )
+                            } finally {
+                                if (cropBmp !== workingBmp) runCatching { cropBmp.recycle() }
+                            }
+                        } finally {
+                            if (workingBmp !== tf.bitmap) runCatching { workingBmp.recycle() }
+                        }
                     }
-                    try {
-                        val singleWebp = compressSingleWebp(workingBmp, step.quality)
-                        val bitstream = extractFrameBitstream(singleWebp) ?: continue
-                        if (bitstream.hasAlpha) anyAlpha = true
-                        framePayloads.add(bitstream)
-                    } finally {
-                        if (workingBmp !== bmp) runCatching { workingBmp.recycle() }
-                    }
+                } finally {
+                    runCatching { refCanvasBmp?.recycle() }
                 }
 
                 if (framePayloads.size < 2) {
@@ -268,7 +329,6 @@ object WebpStickerEncoder {
 
                 val muxed = muxAnimatedWebp(
                     frames = framePayloads,
-                    totalDurationMs = totalDurationMs,
                     hasAlpha = anyAlpha,
                     packName = packName,
                     author = author,
@@ -277,13 +337,14 @@ object WebpStickerEncoder {
 
                 val isLastAttempt = stepIdx == ANIM_LADDER.lastIndex
                 if (muxed.size <= MAX_ANIMATED_BYTES || isLastAttempt) {
+                    val actualAnimMs = framePayloads.sumOf { it.delayMs.toLong() }
                     onLog?.invoke(
-                        "Figurinha animada pronta: ${muxed.size / 1024} KB (${framePayloads.size} quadros @ ${effectiveFps.roundToInt()} fps, q=${step.quality})"
+                        "Figurinha 512×512 pronta: ${muxed.size / 1024} KB (${framePayloads.size} quadros @ ${effectiveFps.roundToInt()} fps, q=${step.quality})"
                     )
                     return EncodedSticker(
                         webpBytes = muxed,
                         isAnimated = true,
-                        durationMs = totalDurationMs,
+                        durationMs = actualAnimMs,
                         frameCount = framePayloads.size
                     )
                 }
@@ -292,6 +353,154 @@ object WebpStickerEncoder {
         } finally {
             bitmaps.forEach { runCatching { it.recycle() } }
         }
+    }
+
+    private fun pickFramesAtFps(
+        bitmaps: List<Bitmap>,
+        sourceFps: Double,
+        effectiveFps: Double
+    ): List<Bitmap> {
+        val picked = ArrayList<Bitmap>()
+        var lastIdx = -1
+        var k = 0
+        while (true) {
+            val srcIdx = ((k * sourceFps) / effectiveFps).roundToInt()
+            if (srcIdx >= bitmaps.size) break
+            if (srcIdx != lastIdx) {
+                picked.add(bitmaps[srcIdx])
+                lastIdx = srcIdx
+            }
+            k++
+        }
+        if (picked.size < 2 && bitmaps.size >= 2) {
+            picked.clear()
+            picked.add(bitmaps.first())
+            picked.add(bitmaps.last())
+        }
+        return picked
+    }
+
+    private fun deduplicateTimedFrames(
+        picked: List<Bitmap>,
+        totalDurationMs: Long
+    ): List<TimedBitmapFrame> {
+        val count = picked.size
+        val initial = ArrayList<TimedBitmapFrame>(count)
+        for (idx in 0 until count) {
+            val startT = (idx.toLong() * totalDurationMs) / count
+            val endT = ((idx + 1).toLong() * totalDurationMs) / count
+            val delay = (endT - startT).toInt().coerceIn(20, 1000)
+            initial.add(TimedBitmapFrame(picked[idx], delay))
+        }
+        if (initial.size <= 2) return initial
+
+        val merged = ArrayList<TimedBitmapFrame>(initial.size)
+        merged.add(initial[0])
+        for (i in 1 until initial.size) {
+            val prev = merged.last()
+            val cur = initial[i]
+            // Keep at least 2 frames overall, and merge near-identical consecutive frames
+            if (merged.size >= 2 && prev.delayMs + cur.delayMs <= 1500 && areBitmapsNearlyIdentical(prev.bitmap, cur.bitmap)) {
+                prev.delayMs += cur.delayMs
+            } else {
+                merged.add(cur)
+            }
+        }
+        return merged
+    }
+
+    private fun areBitmapsNearlyIdentical(a: Bitmap, b: Bitmap): Boolean {
+        if (a === b) return true
+        if (a.hasAlpha() != b.hasAlpha()) return false
+        var totalDiff = 0L
+        var samples = 0
+        var y = 4
+        while (y < STICKER_SIZE) {
+            var x = 4
+            while (x < STICKER_SIZE) {
+                val p1 = a.getPixel(x, y)
+                val p2 = b.getPixel(x, y)
+                val dr = kotlin.math.abs(((p1 shr 16) and 0xFF) - ((p2 shr 16) and 0xFF))
+                val dg = kotlin.math.abs(((p1 shr 8) and 0xFF) - ((p2 shr 8) and 0xFF))
+                val db = kotlin.math.abs((p1 and 0xFF) - (p2 and 0xFF))
+                if (dr > 6 || dg > 6 || db > 6) return false
+                totalDiff += dr + dg + db
+                samples++
+                x += 8
+            }
+            y += 8
+        }
+        return samples > 0 && (totalDiff.toDouble() / (samples * 3)) < 1.0
+    }
+
+    /**
+     * Finds the tight even-aligned bounding rectangle `[x, y, w, h]` of changed pixels between [prev] and [curr].
+     */
+    private fun computeChangedEvenRect(prev: IntArray, curr: IntArray): IntArray? {
+        var minX = STICKER_SIZE
+        var minY = STICKER_SIZE
+        var maxX = -1
+        var maxY = -1
+
+        for (y in 0 until STICKER_SIZE) {
+            val rowOff = y * STICKER_SIZE
+            for (x in 0 until STICKER_SIZE) {
+                val p1 = prev[rowOff + x]
+                val p2 = curr[rowOff + x]
+                if (p1 == p2) continue
+                val dr = kotlin.math.abs(((p1 shr 16) and 0xFF) - ((p2 shr 16) and 0xFF))
+                val dg = kotlin.math.abs(((p1 shr 8) and 0xFF) - ((p2 shr 8) and 0xFF))
+                val db = kotlin.math.abs((p1 and 0xFF) - (p2 and 0xFF))
+                if (dr > 4 || dg > 4 || db > 4) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+            }
+        }
+        if (maxX < minX || maxY < minY) {
+            // Identical within threshold -> minimal 2x2 patch at (0,0)
+            return intArrayOf(0, 0, 2, 2)
+        }
+        // Expand by 2px margin for VP8 macroblock edges and align X,Y down to even coordinates
+        val alignedX = (minX - 2).coerceAtLeast(0) and 0x7FFFFFFE
+        val alignedY = (minY - 2).coerceAtLeast(0) and 0x7FFFFFFE
+        val rawEndX = (maxX + 3).coerceAtMost(STICKER_SIZE)
+        val rawEndY = (maxY + 3).coerceAtMost(STICKER_SIZE)
+        var w = (rawEndX - alignedX).coerceAtLeast(2)
+        var h = (rawEndY - alignedY).coerceAtLeast(2)
+        if ((w and 1) == 1) w = (w + 1).coerceAtMost(STICKER_SIZE - alignedX)
+        if ((h and 1) == 1) h = (h + 1).coerceAtMost(STICKER_SIZE - alignedY)
+        if (w < 2 || h < 2) return null
+        return intArrayOf(alignedX, alignedY, w, h)
+    }
+
+    private fun estimateStartingLadderStep(bitmaps: List<Bitmap>, sourceFps: Double): Int {
+        if (bitmaps.size <= 16) return 0
+        val sampleIndices = intArrayOf(0, bitmaps.size / 2, bitmaps.lastIndex).distinct()
+        for (idx in 0 until ANIM_LADDER.lastIndex) {
+            val step = ANIM_LADDER[idx]
+            val effectiveFps = min(step.maxFps.toDouble(), sourceFps)
+            val estFrameCount = max(2, (bitmaps.size * (effectiveFps / sourceFps)).roundToInt())
+            var sampleBytes = 0
+            for (sIdx in sampleIndices) {
+                val src = bitmaps[sIdx]
+                val work = if (step.detailSize < STICKER_SIZE) downscaleAndRestore512(src, step.detailSize) else src
+                try {
+                    sampleBytes += compressSingleWebp(work, step.quality).size
+                } finally {
+                    if (work !== src) runCatching { work.recycle() }
+                }
+            }
+            val avgFrameBytes = sampleBytes / sampleIndices.size
+            // Account for delta sub-rect savings (~0.78x on typical videos) while avoiding wasted full passes on huge clips
+            val projectedTotal = (avgFrameBytes * estFrameCount * 0.78).toInt()
+            if (projectedTotal <= (MAX_ANIMATED_BYTES * 1.18).toInt()) {
+                return max(0, idx - 1)
+            }
+        }
+        return max(0, ANIM_LADDER.lastIndex - 1)
     }
 
     private fun downscaleAndRestore512(source512: Bitmap, detailSize: Int): Bitmap {
@@ -384,15 +593,15 @@ object WebpStickerEncoder {
             val clipDurationMs = min(requestedMs, availableMs)
 
             val targetFps = when {
-                clipDurationMs <= 5_200L -> 15
-                clipDurationMs <= 7_500L -> 12
-                else -> 10
+                clipDurationMs <= 4_200L -> 18
+                clipDurationMs <= 6_800L -> 15
+                else -> 12
             }
-            val frameIntervalMs = (1000.0 / targetFps).roundToInt().coerceIn(66, 120)
+            val frameIntervalMs = (1000.0 / targetFps).roundToInt().coerceIn(55, 120)
             val totalFrames = (clipDurationMs / frameIntervalMs).toInt().coerceIn(2, MAX_EXTRACTED_FRAMES)
 
             onLog?.invoke(
-                "Extraindo $totalFrames quadros fluidos (${(clipDurationMs / 1000f)}s @ $targetFps fps)..."
+                "Extraindo $totalFrames quadros 512×512 (${(clipDurationMs / 1000f)}s @ $targetFps fps)..."
             )
 
             val bitmaps = ArrayList<Bitmap>(totalFrames)
@@ -410,7 +619,7 @@ object WebpStickerEncoder {
                         val spanCount = (endIdx - firstIdx).coerceAtLeast(1)
 
                         // Decode in small sequential batches of up to 16 frames to keep peak RAM low (supports full 10s @ 30fps)
-                        if (spanCount <= 360) {
+                        if (spanCount <= 420) {
                             val wantedIndices = IntArray(totalFrames) { f ->
                                 (firstIdx + (f.toLong() * spanCount / totalFrames).toInt())
                                     .coerceIn(firstIdx, endIdx - 1)
@@ -519,11 +728,12 @@ object WebpStickerEncoder {
     private fun decodeRetrieverFrameAt(retriever: MediaMetadataRetriever, timeUs: Long): Bitmap? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             runCatching {
+                // Use 1280x1280 max box so 9:16 vertical videos stay >= 720x1280 (never downscaled below 512px before cropping!)
                 retriever.getScaledFrameAtTime(
                     timeUs,
                     MediaMetadataRetriever.OPTION_CLOSEST,
-                    768,
-                    768
+                    1280,
+                    1280
                 )
             }.getOrNull()?.let { return it }
         }
@@ -776,6 +986,16 @@ object WebpStickerEncoder {
 
     private class FrameBitstream(val bytes: ByteArray, val hasAlpha: Boolean)
 
+    private class AnmfFramePayload(
+        val bytes: ByteArray,
+        val hasAlpha: Boolean,
+        val x: Int,
+        val y: Int,
+        val width: Int,
+        val height: Int,
+        val delayMs: Int
+    )
+
     /**
      * Extracts the raw `ALPH` + `VP8 ` / `VP8L` chunk stream from a single-frame WebP file.
      * Carefully handles odd-sized chunks at EOF where `libwebp` omits the trailing pad byte.
@@ -813,8 +1033,7 @@ object WebpStickerEncoder {
     }
 
     private fun muxAnimatedWebp(
-        frames: List<FrameBitstream>,
-        totalDurationMs: Long,
+        frames: List<AnmfFramePayload>,
         hasAlpha: Boolean,
         packName: String,
         author: String,
@@ -834,21 +1053,18 @@ object WebpStickerEncoder {
         val animPayload = byteArrayOf(0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
         writeChunk(body, "ANIM", animPayload)
 
-        // ANMF chunks: distribute totalDurationMs across frames so total duration never drifts
-        val count = frames.size
-        for (idx in frames.indices) {
-            val frame = frames[idx]
-            val startT = (idx.toLong() * totalDurationMs) / count
-            val endT = ((idx + 1).toLong() * totalDurationMs) / count
-            val frameDelayMs = (endT - startT).toInt().coerceIn(20, 1000)
-
+        // ANMF chunks with even-aligned (x/2, y/2) sub-rectangle delta support and deduplicated delays
+        for (frame in frames) {
             val anmfHeader = ByteArray(16)
-            // X=0 (0..2), Y=0 (3..5)
-            writeUInt24LE(anmfHeader, 6, STICKER_SIZE - 1)
-            writeUInt24LE(anmfHeader, 9, STICKER_SIZE - 1)
-            writeUInt24LE(anmfHeader, 12, frameDelayMs)
-            // Bit 1 (0x02) = NO_BLEND; Bit 0 (0x01) = DISPOSE_BACKGROUND when transparent, 0 when opaque
-            anmfHeader[15] = if (frame.hasAlpha || hasAlpha) 0x03 else 0x02
+            writeUInt24LE(anmfHeader, 0, (frame.x / 2).coerceAtLeast(0))
+            writeUInt24LE(anmfHeader, 3, (frame.y / 2).coerceAtLeast(0))
+            writeUInt24LE(anmfHeader, 6, (frame.width - 1).coerceIn(0, STICKER_SIZE - 1))
+            writeUInt24LE(anmfHeader, 9, (frame.height - 1).coerceIn(0, STICKER_SIZE - 1))
+            writeUInt24LE(anmfHeader, 12, frame.delayMs.coerceIn(20, 5000))
+            // Bit 1 (0x02) = NO_BLEND; Bit 0 (0x01) = DISPOSE_BACKGROUND only when full-frame transparent
+            val isFullFrameAlpha = (frame.hasAlpha || hasAlpha) &&
+                frame.x == 0 && frame.y == 0 && frame.width == STICKER_SIZE && frame.height == STICKER_SIZE
+            anmfHeader[15] = if (isFullFrameAlpha) 0x03 else 0x02
 
             val anmfPayload = ByteArray(16 + frame.bytes.size)
             System.arraycopy(anmfHeader, 0, anmfPayload, 0, 16)

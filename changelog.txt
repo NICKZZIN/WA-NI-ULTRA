@@ -1,7 +1,7 @@
-[WA-NI-ULTRA 1.7.8]
+[WA-NI-ULTRA 1.7.9]
 
 [NEW]
-* Reboot & Reinstall-Proof SoundBot Session Persistence: atomic fsync writes + automatic creds.json.bak recovery + external session mirror in Documents/WA-NI-ULTRA/soundbot_sessao so pairing survives phone reboots and app updates/reinstalls
-* Old Quoted Media Capture Fix (/fig & /figsom): hooks message_quoted & message_quoted_media with retry + file_hash deduplication + automatic encrypted MMS CDN download & AES-256-CBC decryption for older videos/images/audios sent before turning the bot on
-* 10-Second Native Sound Stickers (/figsom & /fig): raised default animated Sound Sticker & Video Sticker duration limit to 10s (with adaptive 490 KB WebP quality ladder and exact audio-animation sync)
+* WhatsApp Media Albums Support (/fig, /figsom & Long-Press): converts entire media albums (4+ grouped photos/videos) via reply, caption, or follow-up command, and automatically downloads/decrypts undownloaded album items
+* Dual Reaction-Tray Buttons on Single Media & Albums: shows two independent buttons underneath WhatsApp's emoji reaction bar — "Figurinha" (for images, GIFs, and videos without sound) and "Fig. c/ Som" (for videos with embedded audio), including inside opened Albums (MediaAlbumActivity)
+* High-Definition 512x512 WebP Delta Encoder & 64 kbps VBR Opus Audio: auto-crops videos/photos to 512x512 without unnecessary quality loss (up to 18 FPS, q=90, frame deduplication, and ANMF sub-rectangle delta compression under WhatsApp's 500 KB WebP cap + separate 256 KB studio-grade 64 kbps Opus audio)
 * Supported WhatsApp & WhatsApp Business versions: 2.26.40.xx through 2.26.46.xx

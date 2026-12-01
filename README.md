@@ -3,15 +3,19 @@
 Módulo Xposed completo para **WhatsApp** e **WhatsApp Business** (via LSPosed / Vector / YukiHookAPI 1.5), **100% gratuito**, **100% traduzido em Português** e com **Bot de Figurinhas e Áudio integrado** — sem chaves de API externas, sem pareamento e sem planos pagos.
 
 - **Telegram:** [@NickC137](https://t.me/NickC137)
-- **Versão atual:** `1.7.8`
+- **Versão atual:** `1.7.9`
 
 ---
 
-## Principais Novidades (v1.7.8)
+## Principais Novidades (v1.7.9)
 
-### 1. Bot de Figurinhas + Motor Embutido de Figurinhas com Som Reais (`/figsom`)
+### 1. Bot de Figurinhas + Motor Embutido de Figurinhas com Som Reais (`/figsom`) e Suporte a Álbuns
 - **Figurinhas com Som 100% Oficiais do WhatsApp (Subprocesso Node.js + Baileys Embutido):** roda um motor isolado (`:soundbot`) com `@whiskeysockets/baileys` + empacotamento `134 › 1 › 26 › 26` + `streamingSidecar` e sincronia exata de duração áudio/animação. Envia **Figurinhas com Som reais** (imagem/vídeo animado + som embutidos numa única figurinha oficial do WhatsApp, que toca em qualquer aparelho, favorita com som e encaminha com som — inclusive no seu próprio chat `wa.me`!).
-- **Conexão única por Código de 8 Dígitos direto no celular + Chave Liga/Desliga de Bateria:** gere o código de 8 dígitos direto no Painel do Bot do WA-NI-ULTRA uma única vez. Quando não quiser gastar bateria extra, basta desligar a chave **"Ativar Figurinhas com Som"** para encerrar totalmente o subprocesso (`0%` de bateria extra e `0 MB` de RAM), mantendo o `/fig` e `/limites` ativos via Xposed!
+- **Suporte Completo a Álbuns do WhatsApp + 2 Botões na Barra de Reações:**
+  - Os comandos **`/fig`** e **`/figsom`** agora reconhecem **Álbuns de Mídia** (4+ fotos/vídeos agrupados): basta responder ao álbum no chat, enviar o álbum com o comando na legenda ou mandar o comando logo em seguida!
+  - Ao segurar o dedo em qualquer mídia única **ou dentro de um álbum aberto**, aparecem **2 botões separados** logo abaixo dos emojis de reação: **`Figurinha`** (para fotos, GIFs e vídeos sem som) e **`Fig. c/ Som`** (para vídeos com áudio embutido 🔊).
+- **Alta Qualidade 512×512 Adaptativa (`q=90` / `18 FPS` / Delta `ANMF`) + Áudio Opus 64 kbps VBR:** recorte automático centralizado em `512×512` sem perda desnecessária de nitidez em vídeos leves/curtos (respeitando o teto oficial de `500 KB` do `.webp` animado e o limite independente de `256 KB` para o áudio `.opus` em alta fidelidade).
+- **Conexão única por Código de 8 Dígitos direto no celular + Chave Liga/Desliga de Bateria:** gere o código de 8 dígitos direto no Painel do Bot do WA-NI-ULTRA uma única vez (sessão blindada contra reinicializações). Quando não quiser gastar bateria extra, basta desligar a chave **"Ativar Figurinhas com Som"** para encerrar totalmente o subprocesso (`0%` de bateria extra e `0 MB` de RAM), mantendo o `/fig` e `/limites` ativos via Xposed!
 - **Comandos no WhatsApp com prefixo `/` (funcionam na legenda da foto/vídeo, respondendo/marcando a mídia ou mandando logo em seguida):**
   - **`/fig`** — transforma foto, GIF ou vídeo (padrão 6s, até 10s) em figurinha 512×512 com metadados EXIF personalizados (Pacote e Autor), envia na conversa e salva automaticamente nos **Favoritos**.
     - Aceita modos (`cortar` padrão, `inteiro`/`ajustar` com bordas transparentes, `esticar`, `redondo`), trecho de vídeo (`/fig 2-7` ou `/fig 5s`), cor e legenda estilo meme (`/fig redondo amarelo bom dia`).
@@ -54,8 +58,3 @@ Módulo Xposed completo para **WhatsApp** e **WhatsApp Business** (via LSPosed /
 
 - **WhatsApp:** `2.26.40.xx` até **`2.26.46.xx`**
 - **WhatsApp Business:** `2.26.40.xx` até **`2.26.46.xx`**
-<<<<<<< HEAD
-
----
-=======
->>>>>>> bd0792b1 (fix: WA-NI-ULTRA v1.7.1 figurinhas animadas, opcao ocultar atalho, assinatura fixa e restauracao de backup ao instalar)
