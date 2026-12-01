@@ -732,4 +732,24 @@
     <string name="sound_engine_btn_copy_code">Copy Code</string>
     <string name="sound_engine_btn_logout">Disconnect / Reset Session</string>
     <string name="sound_engine_code_label">Enter this code in WhatsApp › Linked Devices:</string>
+    <string name="strict_version_lock_title">Master Lock: Disable mod on unsupported WhatsApp</string>
+    <string name="strict_version_lock_sum">Blocks 100% of mod hooks and features if your installed WhatsApp version is not in the supported list</string>
+    <string name="version_s_blocked">Blocked (%1$s — unsupported version)</string>
+    <string name="sticker_bot_max_age_default">⏱️ Capture age limit: up to 30 min</string>
+    <string name="sticker_bot_max_age_sum">Maximum age of messages/media the bot can capture via chat commands (up to 30 min max, preventing old messages from triggering)</string>
+    <string name="sticker_bot_max_age_dialog_title">Max age of captured messages</string>
+    <string name="sticker_bot_max_age_fmt">⏱️ Capture age limit: up to %1$d min</string>
+    <string name="history_backup_card_title">Deleted &amp; Edited Messages Backup</string>
+    <string name="history_backup_card_sum">Backs up and restores your deleted messages and edit history (default folder: Download)</string>
+    <string name="history_backup_now_btn">Backup Now</string>
+    <string name="history_restore_now_btn">Restore History</string>
+    <string name="history_choose_folder_btn">Choose Folder</string>
+    <string name="history_default_folder_btn">Default (Download)</string>
+    <string name="history_auto_backup_switch">Automatic Regular Backup</string>
+    <string name="history_interval_daily">Frequency: Daily (every 24h)</string>
+    <string name="history_interval_weekly">Frequency: Weekly (every 7 days)</string>
+    <string name="history_interval_dialog_title">Automatic Backup Frequency</string>
+    <string name="history_current_folder_fmt">Folder: %1$s</string>
+    <string name="history_folder_saved_fmt">Backup folder set to: %1$s</string>
+    <string name="history_backup_success_fmt">History backup saved to:\n%1$s</string>
 </resources>

@@ -113,15 +113,21 @@ class MessageStore private constructor() {
 
     fun getCurrentMessageByID(row_id: Long): String {
         val db = sqLiteDatabase ?: return ""
-        val columns = arrayOf("text_data")
-        val selection = "_id=?"
-        val selectionArgs = arrayOf(row_id.toString())
         try {
-            db.query("message", columns, selection, selectionArgs, null, null, null).use { cursor ->
-                if (cursor.moveToFirst()) {
-                    return cursor.getString(0)
+            db.query("message", arrayOf("text_data"), "_id=?", arrayOf(row_id.toString()), null, null, null)
+                .use { cursor ->
+                    if (cursor.moveToFirst() && !cursor.isNull(0)) {
+                        val txt = cursor.getString(0).orEmpty()
+                        if (txt.isNotEmpty()) return txt
+                    }
                 }
-            }
+            db.query("message_media", arrayOf("media_caption"), "message_row_id=?", arrayOf(row_id.toString()), null, null, null)
+                .use { cursor ->
+                    if (cursor.moveToFirst() && !cursor.isNull(0)) {
+                        val cap = cursor.getString(0).orEmpty()
+                        if (cap.isNotEmpty()) return cap
+                    }
+                }
         } catch (e: Exception) {
             YukiLog.log(e)
         }

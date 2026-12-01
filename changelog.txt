@@ -1,7 +1,7 @@
-[WA-NI-ULTRA 1.7.9]
+[WA-NI-ULTRA 1.8.0]
 
 [NEW]
-* WhatsApp Media Albums Support (/fig, /figsom & Long-Press): converts entire media albums (4+ grouped photos/videos) via reply, caption, or follow-up command, and automatically downloads/decrypts undownloaded album items
-* Dual Reaction-Tray Buttons on Single Media & Albums: shows two independent buttons underneath WhatsApp's emoji reaction bar — "Figurinha" (for images, GIFs, and videos without sound) and "Fig. c/ Som" (for videos with embedded audio), including inside opened Albums (MediaAlbumActivity)
-* High-Definition 512x512 WebP Delta Encoder & 64 kbps VBR Opus Audio: auto-crops videos/photos to 512x512 without unnecessary quality loss (up to 18 FPS, q=90, frame deduplication, and ANMF sub-rectangle delta compression under WhatsApp's 500 KB WebP cap + separate 256 KB studio-grade 64 kbps Opus audio)
-* Supported WhatsApp & WhatsApp Business versions: 2.26.40.xx through 2.26.46.xx
+* WhatsApp & WhatsApp Business 2.26.47.xx and 2.26.48.xx Support + Strict Master Version Gate: added 2.26.47.xx & 2.26.48.xx support and a master switch on Home that disables 100% of mod functions/hooks if WhatsApp is on an unsupported version
+* 30-Minute Capture Age Limit & Stale Trigger Protection: configurable capture age limit (up to 30 min max) + boot-time & persistent key guards so old synced/downloaded messages never trigger stickers on their own
+* Album Long-Press Buttons & Progressive Reactions (⏳ -> 2️⃣..🔟 -> ⏳ -> ✅/🔊): fixed "Figurinha" & "Fig. c/ Som" buttons on large/undownloaded media albums (33+ items), added reactions to manual typed commands, and added progressive item numbering on albums
+* Blinking Edited/Deleted Icons Fix + Manual & Scheduled History Backup: fixed flickering 📝/🗑️ indicators and SQLite caption edit history, and added manual + daily/weekly automatic backup & restore of deleted/edited messages (smart Download/Downloads folder detection + custom folder picker)

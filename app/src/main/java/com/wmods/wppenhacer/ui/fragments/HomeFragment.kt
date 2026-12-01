@@ -13,8 +13,10 @@ import android.view.ViewGroup
 import android.view.animation.AnimationUtils
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
+import androidx.preference.PreferenceManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.highcapable.yukihookapi.YukiHook
@@ -109,6 +111,22 @@ class HomeFragment : BaseFragment() {
             showDiagnosticsDialog()
         }
 
+        val prefs = PreferenceManager.getDefaultSharedPreferences(requireContext())
+        val strictLock = if (prefs.contains(FeatureLoader.PREF_STRICT_VERSION_LOCK)) {
+            prefs.getBoolean(FeatureLoader.PREF_STRICT_VERSION_LOCK, true)
+        } else {
+            !prefs.getBoolean("bypass_version_check", false)
+        }
+        binding.switchStrictVersionLock.isChecked = strictLock
+        binding.switchStrictVersionLock.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit {
+                putBoolean(FeatureLoader.PREF_STRICT_VERSION_LOCK, isChecked)
+                putBoolean("bypass_version_check", !isChecked)
+            }
+            requireContext().sendBroadcast(Intent("${BuildConfig.APPLICATION_ID}.PREFS_CHANGED"))
+            updatePackageStatuses(requireContext())
+        }
+
         checkForUpdates()
         startCardAnimations()
 
@@ -154,6 +172,15 @@ class HomeFragment : BaseFragment() {
     override fun onResume() {
         super.onResume()
         setDisplayHomeAsUpEnabled(false)
+        val prefs = PreferenceManager.getDefaultSharedPreferences(requireContext())
+        val strictLock = if (prefs.contains(FeatureLoader.PREF_STRICT_VERSION_LOCK)) {
+            prefs.getBoolean(FeatureLoader.PREF_STRICT_VERSION_LOCK, true)
+        } else {
+            !prefs.getBoolean("bypass_version_check", false)
+        }
+        if (binding.switchStrictVersionLock.isChecked != strictLock) {
+            binding.switchStrictVersionLock.isChecked = strictLock
+        }
         updatePackageStatuses(requireContext())
     }
 
@@ -161,36 +188,48 @@ class HomeFragment : BaseFragment() {
         if (App.isOriginalPackage) binding.status3.visibility = View.VISIBLE
         binding.statusTitle3.setText(R.string.business_in_background)
         val version = intent.getStringExtra("VERSION")
+        val blocked = intent.getBooleanExtra("BLOCKED_BY_VERSION", false)
         val supportedList =
             context.resources.getStringArray(R.array.supported_versions_business).toList()
-        if (isSupportedVersion(version, supportedList)) {
+        if (blocked) {
+            binding.statusSummary3.text = getString(R.string.version_s_blocked, version)
+            binding.status3.getChildAt(0).setBackgroundResource(R.drawable.gradient_error)
+            binding.statusIcon3.setImageResource(R.drawable.ic_round_error_outline_24)
+        } else if (isSupportedVersion(version, supportedList)) {
             binding.statusSummary3.text = getString(R.string.version_s, version)
             binding.status3.getChildAt(0).setBackgroundResource(R.drawable.gradient_success)
+            binding.statusIcon3.setImageResource(R.drawable.ic_round_check_circle_24)
         } else {
             binding.statusSummary3.text = getString(R.string.version_s_not_listed, version)
             binding.status3.getChildAt(0).setBackgroundResource(R.drawable.gradient_warning)
+            binding.statusIcon3.setImageResource(R.drawable.ic_round_warning_24)
         }
         binding.rebootBtn2.visibility = View.VISIBLE
         binding.statusSummary3.visibility = View.VISIBLE
-        binding.statusIcon3.setImageResource(R.drawable.ic_round_check_circle_24)
     }
 
     private fun receiverBroadcastWpp(context: Context, intent: Intent) {
         binding.statusTitle2.setText(R.string.whatsapp_in_background)
         val version = intent.getStringExtra("VERSION")
+        val blocked = intent.getBooleanExtra("BLOCKED_BY_VERSION", false)
         val supportedList =
             context.resources.getStringArray(R.array.supported_versions_wpp).toList()
 
-        if (isSupportedVersion(version, supportedList)) {
+        if (blocked) {
+            binding.statusSummary1.text = getString(R.string.version_s_blocked, version)
+            binding.status2.getChildAt(0).setBackgroundResource(R.drawable.gradient_error)
+            binding.statusIcon2.setImageResource(R.drawable.ic_round_error_outline_24)
+        } else if (isSupportedVersion(version, supportedList)) {
             binding.statusSummary1.text = getString(R.string.version_s, version)
             binding.status2.getChildAt(0).setBackgroundResource(R.drawable.gradient_success)
+            binding.statusIcon2.setImageResource(R.drawable.ic_round_check_circle_24)
         } else {
             binding.statusSummary1.text = getString(R.string.version_s_not_listed, version)
             binding.status2.getChildAt(0).setBackgroundResource(R.drawable.gradient_warning)
+            binding.statusIcon2.setImageResource(R.drawable.ic_round_warning_24)
         }
         binding.rebootBtn.visibility = View.VISIBLE
         binding.statusSummary1.visibility = View.VISIBLE
-        binding.statusIcon2.setImageResource(R.drawable.ic_round_check_circle_24)
     }
 
     private fun updateModuleStatus() {

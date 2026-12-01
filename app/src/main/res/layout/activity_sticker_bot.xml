@@ -118,6 +118,21 @@
                         android:textAppearance="?textAppearanceBodySmall"
                         android:textColor="?colorOnSurfaceVariant" />
 
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnMaxCaptureAge"
+                        style="@style/ModernButton.Outlined"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="@dimen/spacing_small"
+                        android:text="@string/sticker_bot_max_age_default" />
+
+                    <com.google.android.material.textview.MaterialTextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/sticker_bot_max_age_sum"
+                        android:textAppearance="?textAppearanceBodySmall"
+                        android:textColor="?colorOnSurfaceVariant" />
+
                     <com.google.android.material.textfield.TextInputLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"

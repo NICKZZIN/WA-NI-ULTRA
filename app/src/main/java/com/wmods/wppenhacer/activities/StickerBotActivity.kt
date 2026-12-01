@@ -24,6 +24,7 @@ import androidx.core.content.edit
 import androidx.core.net.toUri
 import androidx.lifecycle.lifecycleScope
 import androidx.preference.PreferenceManager
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.wmods.wppenhacer.App
 import com.wmods.wppenhacer.BuildConfig
 import com.wmods.wppenhacer.R
@@ -294,10 +295,37 @@ class StickerBotActivity : BaseActivity() {
         binding.switchContextMenuShortcut.setOnCheckedChangeListener { _, checked ->
             prefs.edit { putBoolean(StickerBotFeature.PREF_BOT_CONTEXT_SHORTCUT, checked) }
             StickerBotConsole.append(
-                if (checked) "Botão 'Figurinha' ao segurar foto/vídeo no WhatsApp ATIVADO."
-                else "Botão 'Figurinha' ao segurar foto/vídeo no WhatsApp DESATIVADO (apenas comandos ativos)."
+                if (checked) "Botões 'Figurinha' e 'Fig. c/ Som' ao segurar mídia/álbum ATIVADOS."
+                else "Botões ao segurar mídia DESATIVADOS (apenas comandos ativos)."
             )
             notifyPrefsUpdated()
+        }
+
+        val initialMaxAge = prefs.getInt(StickerBotFeature.PREF_BOT_MAX_AGE_MINUTES, 30).coerceIn(1, 30)
+        updateMaxAgeButtonLabel(initialMaxAge)
+        binding.btnMaxCaptureAge.setOnClickListener {
+            val ageValues = intArrayOf(5, 10, 15, 20, 30)
+            val ageLabels = arrayOf(
+                "Até 5 minutos",
+                "Até 10 minutos",
+                "Até 15 minutos",
+                "Até 20 minutos",
+                "Até 30 minutos (Máximo)"
+            )
+            val currentAge = prefs.getInt(StickerBotFeature.PREF_BOT_MAX_AGE_MINUTES, 30).coerceIn(1, 30)
+            val checkedIdx = ageValues.indexOfFirst { it == currentAge }.let { if (it >= 0) it else ageValues.lastIndex }
+            MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.sticker_bot_max_age_dialog_title)
+                .setSingleChoiceItems(ageLabels, checkedIdx) { dlg, which ->
+                    val chosen = ageValues[which]
+                    prefs.edit { putInt(StickerBotFeature.PREF_BOT_MAX_AGE_MINUTES, chosen) }
+                    updateMaxAgeButtonLabel(chosen)
+                    StickerBotConsole.append("Limite de idade das mensagens captadas ajustado para $chosen min.")
+                    notifyPrefsUpdated()
+                    dlg.dismiss()
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
         }
 
         setupTerminalScrollTouch()
@@ -651,6 +679,10 @@ class StickerBotActivity : BaseActivity() {
             "Figurinha enviada para a conversa no WhatsApp!",
             Toast.LENGTH_LONG
         ).show()
+    }
+
+    private fun updateMaxAgeButtonLabel(minutes: Int) {
+        binding.btnMaxCaptureAge.text = getString(R.string.sticker_bot_max_age_fmt, minutes)
     }
 
     private fun notifyPrefsUpdated() {

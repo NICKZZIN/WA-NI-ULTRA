@@ -723,4 +723,24 @@
     <string name="sound_engine_btn_copy_code">Copiar Código</string>
     <string name="sound_engine_btn_logout">Desconectar / Limpar Sessão</string>
     <string name="sound_engine_code_label">Digite este código no WhatsApp › Aparelhos conectados:</string>
+    <string name="strict_version_lock_title">Chave Principal: Limitar em versões não suportadas</string>
+    <string name="strict_version_lock_sum">Nenhuma função do mod funcionará caso a versão instalada do seu WhatsApp não esteja na lista suportada</string>
+    <string name="version_s_blocked">Bloqueado (%1$s — versão não suportada)</string>
+    <string name="sticker_bot_max_age_default">⏱️ Limite de captura: até 30 min</string>
+    <string name="sticker_bot_max_age_sum">Quão antigas as mensagens/mídias podem ser para o bot captar por comando (máx. 30 min, evitando disparos em mensagens antigas)</string>
+    <string name="sticker_bot_max_age_dialog_title">Limite de antiguidade das mensagens</string>
+    <string name="sticker_bot_max_age_fmt">⏱️ Limite de captura: até %1$d min</string>
+    <string name="history_backup_card_title">Backup de Mensagens Apagadas e Editadas</string>
+    <string name="history_backup_card_sum">Salva e restaura seu histórico de edições e mensagens apagadas (pasta padrão: Download principal do aparelho)</string>
+    <string name="history_backup_now_btn">Fazer Backup</string>
+    <string name="history_restore_now_btn">Restaurar Histórico</string>
+    <string name="history_choose_folder_btn">Escolher Pasta</string>
+    <string name="history_default_folder_btn">Padrão (Download)</string>
+    <string name="history_auto_backup_switch">Backup Automático Regular</string>
+    <string name="history_interval_daily">Frequência: Diariamente (a cada 24h)</string>
+    <string name="history_interval_weekly">Frequência: Semanalmente (a cada 7 dias)</string>
+    <string name="history_interval_dialog_title">Frequência do Backup Automático</string>
+    <string name="history_current_folder_fmt">Pasta atual: %1$s</string>
+    <string name="history_folder_saved_fmt">Pasta de backup definida: %1$s</string>
+    <string name="history_backup_success_fmt">Backup do histórico salvo em:\n%1$s</string>
 </resources>

@@ -1,9 +1,13 @@
 package com.wmods.wppenhacer.xposed.features.general
 
 import android.annotation.SuppressLint
+import android.content.ContentValues
 import android.content.SharedPreferences
+import android.database.sqlite.SQLiteDatabase
 import android.graphics.Color
 import android.graphics.Typeface
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -12,6 +16,8 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
 import androidx.core.widget.NestedScrollView
+import com.highcapable.kavaref.KavaRef.Companion.resolve
+import com.highcapable.yukihookapi.extension.kavaref.hookAll
 import com.wmods.wppenhacer.R
 import com.wmods.wppenhacer.adapter.MessageAdapter
 import com.wmods.wppenhacer.views.NoScrollListView
@@ -20,6 +26,7 @@ import com.wmods.wppenhacer.xposed.core.WppCore
 import com.wmods.wppenhacer.xposed.core.components.FMessageWpp
 import com.wmods.wppenhacer.xposed.core.db.MessageHistoryStore
 import com.wmods.wppenhacer.xposed.core.db.MessageHistoryStore.MessageItem
+import com.wmods.wppenhacer.xposed.core.db.MessageStore
 import com.wmods.wppenhacer.xposed.core.devkit.Unobfuscator.getMethodDescriptor
 import com.wmods.wppenhacer.xposed.core.devkit.Unobfuscator.loadCallerMessageEditMethod
 import com.wmods.wppenhacer.xposed.core.devkit.Unobfuscator.loadGetEditMessageMethod
@@ -47,33 +54,47 @@ class ShowEditMessage(loader: ClassLoader, preferences: SharedPreferences) :
 
         onMessageEdit.hook {
             before {
-                val invoked = callerMessageEditMethod.invoke(null, args[0])
-                val timestamp = ReflectionUtils.getLongField(invoked, "A00")
-                val fMessage = FMessageWpp(args[0])
-                val id = fMessage.rowId
-                var newMessage = fMessage.messageStr
-                if (newMessage == null) {
-                    val methods = ReflectionUtils.findAllMethodsUsingFilter(
-                        args[0]!!.javaClass
-                    ) { method ->
-                        method.returnType == String::class.java && ReflectionUtils.isOverridden(
-                            method
-                        )
+                runCatching {
+                    val invoked = callerMessageEditMethod.invoke(null, args[0])
+                    val timestamp = ReflectionUtils.getLongField(invoked, "A00")
+                    val fMessage = FMessageWpp(args[0])
+                    var id = fMessage.rowId
+                    if (id <= 0L) {
+                        val origKey = runCatching { fMessage.originalKey.messageID }.getOrNull()
+                        if (!origKey.isNullOrBlank()) {
+                            id = MessageStore.getInstance().getIdfromKey(origKey)
+                        }
                     }
-                    for (method in methods) {
-                        newMessage = method!!.invoke(args[0]) as String?
-                        if (newMessage != null) break
+                    if (id <= 0L) {
+                        val msgKey = runCatching { fMessage.key.messageID }.getOrNull()
+                        if (!msgKey.isNullOrBlank()) {
+                            id = MessageStore.getInstance().getIdfromKey(msgKey)
+                        }
                     }
-                    if (newMessage == null) return@before
-                }
-                try {
-                    MessageHistoryStore.getInstance()
-                        .recordEditMessageAsync(id, newMessage, timestamp)
-                } catch (e: Exception) {
-                    logDebug(e)
-                }
+                    var newMessage = fMessage.messageStr
+                    if (newMessage == null) {
+                        val methods = ReflectionUtils.findAllMethodsUsingFilter(
+                            args[0]!!.javaClass
+                        ) { method ->
+                            method.returnType == String::class.java && ReflectionUtils.isOverridden(
+                                method
+                            )
+                        }
+                        for (method in methods) {
+                            newMessage = method!!.invoke(args[0]) as String?
+                            if (newMessage != null) break
+                        }
+                    }
+                    if (id > 0L && !newMessage.isNullOrBlank()) {
+                        MessageHistoryStore.getInstance()
+                            .recordEditMessageAsync(id, newMessage!!, timestamp)
+                    }
+                }.onFailure { logDebug(it) }
             }
         }
+
+        // SQLite-level edit capture for text messages, photo/video captions, and album captions!
+        hookSqliteMessageEdits()
 
         val strEmoji = "\uD83D\uDCDD"
 
@@ -89,9 +110,7 @@ class ShowEditMessage(loader: ClassLoader, preferences: SharedPreferences) :
                         view.findViewById<View?>(Utils.getID("edit_label", "id")) as TextView?
                     if (textView != null) {
                         textView.paint.isUnderlineText = true
-                        if (!textView.text.toString().contains(strEmoji)) {
-                            textView.append(strEmoji)
-                        }
+                        ensureStickyEditEmoji(textView, strEmoji)
                         val messageId = fMessage.key.messageID
                         val rowId = fMessage.rowId
                         textView.setOnClickListener {
@@ -100,7 +119,7 @@ class ShowEditMessage(loader: ClassLoader, preferences: SharedPreferences) :
                                     messageId
                                 )
                             ) return@setOnClickListener
-                            MessageHistoryStore.getInstance().getMessagesAsync(rowId) { messages ->
+                            resolveEditHistoryWithAlbumFallback(rowId, fMessage) { messages ->
                                 if (ConversationItemListener.isViewBoundToMessage(
                                         view,
                                         messageId
@@ -114,6 +133,157 @@ class ShowEditMessage(loader: ClassLoader, preferences: SharedPreferences) :
                 }
             }
         )
+    }
+
+    private fun ensureStickyEditEmoji(textView: TextView, emoji: String) {
+        val current = textView.text?.toString().orEmpty()
+        if (current.isNotBlank() && !current.contains(emoji)) {
+            textView.append(emoji)
+        }
+        val existingWatcher = ReflectionUtils.getAdditionalInstanceField(textView, FIELD_EDIT_LABEL_WATCHER)
+        if (existingWatcher != null) return
+
+        val watcher = object : TextWatcher {
+            private var selfUpdating = false
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                if (selfUpdating || s == null) return
+                val str = s.toString()
+                if (str.isNotBlank() && !str.contains(emoji)) {
+                    selfUpdating = true
+                    try {
+                        s.append(emoji)
+                        textView.paint.isUnderlineText = true
+                    } finally {
+                        selfUpdating = false
+                    }
+                }
+            }
+        }
+        textView.addTextChangedListener(watcher)
+        ReflectionUtils.setAdditionalInstanceField(textView, FIELD_EDIT_LABEL_WATCHER, watcher)
+    }
+
+    private fun hookSqliteMessageEdits() {
+        runCatching {
+            SQLiteDatabase::class.java.resolve().method {
+                name = "updateWithOnConflict"
+            }.hookAll {
+                before {
+                    val db = instance as? SQLiteDatabase ?: return@before
+                    val path = db.path ?: return@before
+                    if (!path.endsWith("/msgstore.db") || !db.isOpen) return@before
+                    val table = args.getOrNull(0) as? String ?: return@before
+                    val values = args.getOrNull(1) as? ContentValues ?: return@before
+                    val whereClause = args.getOrNull(2) as? String
+                    @Suppress("UNCHECKED_CAST")
+                    val whereArgs = (args.getOrNull(3) as? Array<*>)
+                        ?.map { it?.toString().orEmpty() }
+                        ?.toTypedArray()
+
+                    captureBeforeUpdate(db, table, values, whereClause, whereArgs)
+                }
+            }
+        }.onFailure { logDebug(it) }
+    }
+
+    private fun captureBeforeUpdate(
+        db: SQLiteDatabase,
+        table: String,
+        values: ContentValues,
+        whereClause: String?,
+        whereArgs: Array<String>?
+    ) {
+        if (whereClause.isNullOrBlank()) return
+        runCatching {
+            when (table) {
+                "message" -> {
+                    if (!values.containsKey("text_data")) return
+                    val newText = values.getAsString("text_data")?.trim().orEmpty()
+                    if (newText.isEmpty()) return
+                    db.rawQuery(
+                        "SELECT _id, text_data FROM message WHERE $whereClause LIMIT 5",
+                        whereArgs
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            val rowId = c.getLong(0)
+                            val oldText = if (c.isNull(1)) "" else c.getString(1).orEmpty().trim()
+                            if (rowId > 0L && oldText.isNotEmpty() && oldText != newText) {
+                                MessageHistoryStore.getInstance()
+                                    .recordEditTransitionAsync(rowId, oldText, newText, System.currentTimeMillis())
+                            }
+                        }
+                    }
+                }
+                "message_media" -> {
+                    if (!values.containsKey("media_caption")) return
+                    val newCap = values.getAsString("media_caption")?.trim().orEmpty()
+                    if (newCap.isEmpty()) return
+                    db.rawQuery(
+                        "SELECT message_row_id, media_caption FROM message_media WHERE $whereClause LIMIT 5",
+                        whereArgs
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            val rowId = c.getLong(0)
+                            val oldCap = if (c.isNull(1)) "" else c.getString(1).orEmpty().trim()
+                            if (rowId > 0L && oldCap.isNotEmpty() && oldCap != newCap) {
+                                MessageHistoryStore.getInstance()
+                                    .recordEditTransitionAsync(rowId, oldCap, newCap, System.currentTimeMillis())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun resolveEditHistoryWithAlbumFallback(
+        rowId: Long,
+        fMessage: FMessageWpp,
+        callback: (ArrayList<MessageItem>) -> Unit
+    ) {
+        Utils.databaseExecutor.execute {
+            val store = MessageHistoryStore.getInstance()
+            var found = if (rowId > 0L) store.getMessages(rowId) else null
+
+            // If tapped on an Album bubble where another sibling row held the edited caption, check nearby rows
+            if (found.isNullOrEmpty() && rowId > 0L) {
+                for (delta in -35..35) {
+                    if (delta == 0) continue
+                    val candidateId = rowId + delta
+                    if (candidateId <= 0L) continue
+                    val candidateMsgs = store.getMessages(candidateId)
+                    if (!candidateMsgs.isNullOrEmpty()) {
+                        found = candidateMsgs
+                        break
+                    }
+                }
+            }
+
+            // Never show a blank empty black box if the message was edited before the mod recorded it
+            val finalMessages = if (!found.isNullOrEmpty()) {
+                found
+            } else {
+                val currentTxt = fMessage.messageStr?.takeIf { it.isNotBlank() }
+                    ?: (if (rowId > 0L) MessageStore.getInstance().getCurrentMessageByID(rowId) else "")
+                ArrayList<MessageItem>().apply {
+                    if (currentTxt.isNotBlank()) {
+                        add(MessageItem(rowId, currentTxt, fMessage.timeStamp.coerceAtLeast(0L)))
+                    } else {
+                        add(MessageItem(rowId, "(Edição anterior à ativação do histórico)", 0L))
+                    }
+                }
+            }
+
+            WppCore.getCurrentActivity()?.runOnUiThread {
+                callback(finalMessages)
+            }
+        }
+    }
+
+    companion object {
+        private const val FIELD_EDIT_LABEL_WATCHER = "wae_edit_label_watcher"
     }
 
     @SuppressLint("SetTextI18n")

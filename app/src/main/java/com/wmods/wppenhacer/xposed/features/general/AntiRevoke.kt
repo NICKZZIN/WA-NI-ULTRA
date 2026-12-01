@@ -4,6 +4,8 @@ import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.Editable
+import android.text.TextWatcher
 import android.util.LruCache
 import android.view.View
 import android.view.ViewGroup
@@ -38,6 +40,9 @@ class AntiRevoke(loader: ClassLoader, preferences: SharedPreferences) :
     companion object {
         private const val FIELD_ORIGINAL_DATE_TEXT = "originalMessage"
         private const val FIELD_DECORATED_DATE_TEXT = "decoratedMessage"
+        private const val FIELD_ACTIVE_REVOKED_MSG_ID = "waeActiveRevokedMsgId"
+        private const val FIELD_ACTIVE_REVOKED_MODE = "waeActiveRevokedMode"
+        private const val FIELD_REVOKED_DATE_WATCHER = "waeRevokedDateWatcher"
 
         private val messageRevokedMap = ConcurrentHashMap<String, MutableSet<String>>()
 
@@ -113,16 +118,20 @@ class AntiRevoke(loader: ClassLoader, preferences: SharedPreferences) :
         }
 
 
+        private fun resolveStripJid(fMessage: FMessageWpp): String? {
+            return fMessage.key.remoteJid.phoneNumber
+                ?: fMessage.key.remoteJid.userRawString?.substringBefore('@')?.takeIf { it.isNotBlank() }
+        }
+
         private fun getRevokedMessagesForJid(fMessage: FMessageWpp): MutableSet<String> {
-            val stripJID =
-                fMessage.key.remoteJid.phoneNumber ?: return Collections.synchronizedSet(HashSet())
+            val stripJID = resolveStripJid(fMessage) ?: return Collections.synchronizedSet(HashSet())
             return messageRevokedMap.computeIfAbsent(stripJID) {
                 Collections.synchronizedSet(HashSet())
             }
         }
 
         private fun loadRevokedMessagesForJid(fMessage: FMessageWpp) {
-            val stripJID = fMessage.key.remoteJid.phoneNumber ?: return
+            val stripJID = resolveStripJid(fMessage) ?: return
             if (loadedRevokedJids.contains(stripJID)) return
             getRevokedMessagesForJid(fMessage).addAll(
                 DelMessageStore.getInstance(Utils.application).getMessagesByJid(stripJID)
@@ -150,7 +159,7 @@ class AntiRevoke(loader: ClassLoader, preferences: SharedPreferences) :
         }
 
         private fun ensureRevokedMessagesLoaded(fMessage: FMessageWpp) {
-            val stripJID = fMessage.key.remoteJid.phoneNumber ?: return
+            val stripJID = resolveStripJid(fMessage) ?: return
             if (loadedRevokedJids.contains(stripJID) || !loadingRevokedJids.add(stripJID)) return
             Utils.databaseExecutor.execute {
                 try {
@@ -164,13 +173,15 @@ class AntiRevoke(loader: ClassLoader, preferences: SharedPreferences) :
         }
 
         private fun persistRevokedMessage(fMessage: FMessageWpp, messageID: String) {
-            val stripJID = fMessage.key.remoteJid.phoneNumber!!
+            val stripJID = resolveStripJid(fMessage) ?: return
+            val nowTs = System.currentTimeMillis()
             val messages = getRevokedMessagesForJid(fMessage)
             messages.add(messageID)
+            revokedTimestampCache[messageID] = nowTs
             DelMessageStore.getInstance(Utils.application).insertMessage(
                 stripJID,
                 messageID,
-                System.currentTimeMillis()
+                nowTs
             )
         }
     }
@@ -291,17 +302,21 @@ class AntiRevoke(loader: ClassLoader, preferences: SharedPreferences) :
     ) {
         if (dateTextView == null) return
         val antirevokeValue = xprefs.getString(antirevokeType, "0")?.toIntOrNull() ?: 0
-        if (antirevokeValue == 0) return
+        if (antirevokeValue == 0) {
+            clearRevokedMessageUI(dateTextView)
+            return
+        }
+
+        ensureStickyRevokedWatcher(dateTextView)
 
         val key = fMessage.key
         val boundMessageId = key.messageID
+        val stripJid = resolveStripJid(fMessage)
+        if (stripJid == null) {
+            clearRevokedMessageUI(dateTextView)
+            return
+        }
 
-        dateTextView.paint.isUnderlineText = false
-        dateTextView.setOnClickListener(null)
-        dateTextView.setCompoundDrawables(null, null, null, null)
-        restoreDateText(dateTextView)
-
-        val stripJid = key.remoteJid.phoneNumber ?: return
         val rowId = fMessage.rowId
         val messageRevokedList = getRevokedMessagesForJid(fMessage)
         val cachedMessageId = if (messageRevokedList.contains(boundMessageId)) {
@@ -310,6 +325,7 @@ class AntiRevoke(loader: ClassLoader, preferences: SharedPreferences) :
             originalMessageKeyCache[rowId]?.takeIf { messageRevokedList.contains(it) }
         }
 
+        // Synchronous zero-flicker fast path when message is already known to be revoked in RAM!
         if (cachedMessageId != null) {
             val cachedTimestamp = revokedTimestampCache[cachedMessageId]
             if (cachedTimestamp != null) {
@@ -322,8 +338,12 @@ class AntiRevoke(loader: ClassLoader, preferences: SharedPreferences) :
                 )
                 return
             }
-        } else if (loadedRevokedJids.contains(stripJid) && isOriginalKeyLookupFresh(rowId)) {
-            return
+        } else {
+            // Only clear previous recycled decoration when binding to a DIFFERENT non-revoked message
+            clearRevokedMessageUI(dateTextView)
+            if (loadedRevokedJids.contains(stripJid) && isOriginalKeyLookupFresh(rowId)) {
+                return
+            }
         }
 
         Utils.databaseExecutor.execute {
@@ -336,13 +356,13 @@ class AntiRevoke(loader: ClassLoader, preferences: SharedPreferences) :
                     }
                 } ?: return@execute
 
+                // Always cache (even 0L sentinel) so future rebinds never fall back to async!
                 val timestamp = revokedTimestampCache[messageId] ?: run {
                     val loadedTimestamp = DelMessageStore.getInstance(Utils.application)
                         .getTimestampByMessageId(messageId)
-                    if (loadedTimestamp > 0) {
-                        revokedTimestampCache[messageId] = loadedTimestamp
-                    }
-                    loadedTimestamp
+                    val normalized = loadedTimestamp.coerceAtLeast(0L)
+                    revokedTimestampCache[messageId] = normalized
+                    normalized
                 }
                 val date = formatRevokedDate(timestamp)
 
@@ -366,6 +386,57 @@ class AntiRevoke(loader: ClassLoader, preferences: SharedPreferences) :
                 logDebug(t)
             }
         }
+    }
+
+    private fun clearRevokedMessageUI(dateTextView: TextView) {
+        ReflectionUtils.removeAdditionalInstanceField(dateTextView, FIELD_ACTIVE_REVOKED_MSG_ID)
+        ReflectionUtils.removeAdditionalInstanceField(dateTextView, FIELD_ACTIVE_REVOKED_MODE)
+        dateTextView.paint.isUnderlineText = false
+        dateTextView.setOnClickListener(null)
+        dateTextView.setCompoundDrawables(null, null, null, null)
+        restoreDateText(dateTextView)
+    }
+
+    private fun ensureStickyRevokedWatcher(dateTextView: TextView) {
+        if (ReflectionUtils.getAdditionalInstanceField(dateTextView, FIELD_REVOKED_DATE_WATCHER) != null) {
+            return
+        }
+        val watcher = object : TextWatcher {
+            private var selfUpdating = false
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                if (selfUpdating || s == null) return
+                val activeMode = ReflectionUtils.getAdditionalInstanceField(
+                    dateTextView,
+                    FIELD_ACTIVE_REVOKED_MODE
+                ) as? Int ?: return
+                selfUpdating = true
+                try {
+                    if (activeMode == 1) {
+                        val prefix = UnobfuscatorCache.getInstance().getString("messagedeleted")
+                        val cur = s.toString()
+                        if (cur.isNotBlank() && !cur.startsWith(prefix)) {
+                            val newDecorated = "$prefix | $cur"
+                            ReflectionUtils.setAdditionalInstanceField(dateTextView, FIELD_ORIGINAL_DATE_TEXT, cur)
+                            ReflectionUtils.setAdditionalInstanceField(dateTextView, FIELD_DECORATED_DATE_TEXT, newDecorated)
+                            s.replace(0, s.length, newDecorated)
+                        }
+                    } else if (activeMode == 2) {
+                        val drawables = dateTextView.compoundDrawables
+                        if (drawables[2] == null) {
+                            val drawable = Utils.application.getDrawable(R.drawable.deleted)
+                            dateTextView.setCompoundDrawablesWithIntrinsicBounds(null, null, drawable, null)
+                            dateTextView.compoundDrawablePadding = 5
+                        }
+                    }
+                } finally {
+                    selfUpdating = false
+                }
+            }
+        }
+        dateTextView.addTextChangedListener(watcher)
+        ReflectionUtils.setAdditionalInstanceField(dateTextView, FIELD_REVOKED_DATE_WATCHER, watcher)
     }
 
     private fun restoreDateText(dateTextView: TextView) {
@@ -424,6 +495,9 @@ class AntiRevoke(loader: ClassLoader, preferences: SharedPreferences) :
         antirevokeValue: Int,
         date: String?
     ) {
+        ReflectionUtils.setAdditionalInstanceField(dateTextView, FIELD_ACTIVE_REVOKED_MSG_ID, boundMessageId)
+        ReflectionUtils.setAdditionalInstanceField(dateTextView, FIELD_ACTIVE_REVOKED_MODE, antirevokeValue)
+
         if (date != null) {
             dateTextView.paint.isUnderlineText = true
             dateTextView.setOnClickListener {
@@ -440,16 +514,22 @@ class AntiRevoke(loader: ClassLoader, preferences: SharedPreferences) :
         }
 
         when (antirevokeValue) {
-            1 -> decorateDateText(dateTextView)
+            1 -> {
+                dateTextView.setCompoundDrawables(null, null, null, null)
+                decorateDateText(dateTextView)
+            }
 
             2 -> {
-                val drawable = Utils.application.getDrawable(R.drawable.deleted)
-                dateTextView.setCompoundDrawablesWithIntrinsicBounds(
-                    null,
-                    null,
-                    drawable,
-                    null
-                )
+                restoreDateText(dateTextView)
+                if (dateTextView.compoundDrawables[2] == null) {
+                    val drawable = Utils.application.getDrawable(R.drawable.deleted)
+                    dateTextView.setCompoundDrawablesWithIntrinsicBounds(
+                        null,
+                        null,
+                        drawable,
+                        null
+                    )
+                }
                 dateTextView.compoundDrawablePadding = 5
             }
         }
@@ -485,7 +565,10 @@ class AntiRevoke(loader: ClassLoader, preferences: SharedPreferences) :
                 try {
                     persistRevokedMessage(fMessage, messageId)
                     val mConversation = WppCore.getCurrentConversation()
-                    if (mConversation != null && fMessage.key.remoteJid.phoneNumber == WppCore.getCurrentUserJid()?.phoneNumber) {
+                    val currentChatStrip = WppCore.getCurrentUserJid()?.let {
+                        it.phoneNumber ?: it.userRawString?.substringBefore('@')
+                    }
+                    if (mConversation != null && resolveStripJid(fMessage) == currentChatStrip) {
                         mConversation.runOnUiThread {
                             ConversationItemListener.notifyDataSetChanged()
                         }

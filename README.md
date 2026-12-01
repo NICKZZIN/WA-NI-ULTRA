@@ -3,11 +3,11 @@
 Módulo Xposed completo para **WhatsApp** e **WhatsApp Business** (via LSPosed / Vector / YukiHookAPI 1.5), **100% gratuito**, **100% traduzido em Português** e com **Bot de Figurinhas e Áudio integrado** — sem chaves de API externas, sem pareamento e sem planos pagos.
 
 - **Telegram:** [@NickC137](https://t.me/NickC137)
-- **Versão atual:** `1.7.9`
+- **Versão atual:** `1.8.0`
 
 ---
 
-## Principais Novidades (v1.7.9)
+## Principais Novidades (v1.8.0)
 
 ### 1. Bot de Figurinhas + Motor Embutido de Figurinhas com Som Reais (`/figsom`) e Suporte a Álbuns
 - **Figurinhas com Som 100% Oficiais do WhatsApp (Subprocesso Node.js + Baileys Embutido):** roda um motor isolado (`:soundbot`) com `@whiskeysockets/baileys` + empacotamento `134 › 1 › 26 › 26` + `streamingSidecar` e sincronia exata de duração áudio/animação. Envia **Figurinhas com Som reais** (imagem/vídeo animado + som embutidos numa única figurinha oficial do WhatsApp, que toca em qualquer aparelho, favorita com som e encaminha com som — inclusive no seu próprio chat `wa.me`!).
@@ -56,5 +56,5 @@ Módulo Xposed completo para **WhatsApp** e **WhatsApp Business** (via LSPosed /
 
 ## Versões suportadas do WhatsApp
 
-- **WhatsApp:** `2.26.40.xx` até **`2.26.46.xx`**
-- **WhatsApp Business:** `2.26.40.xx` até **`2.26.46.xx`**
+- **WhatsApp:** `2.26.40.xx` até **`2.26.48.xx`**
+- **WhatsApp Business:** `2.26.40.xx` até **`2.26.48.xx`**

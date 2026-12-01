@@ -23,6 +23,7 @@ import com.wmods.wppenhacer.xposed.core.ViewHookDispatcher
 import com.wmods.wppenhacer.xposed.core.WppCore
 import com.wmods.wppenhacer.xposed.core.components.FMessageWpp
 import com.wmods.wppenhacer.xposed.core.devkit.Unobfuscator
+import com.wmods.wppenhacer.xposed.features.listeners.ConversationItemListener
 import com.wmods.wppenhacer.xposed.utils.DesignUtils
 import com.wmods.wppenhacer.xposed.utils.ModuleContextWrapper
 import com.wmods.wppenhacer.xposed.utils.ReflectionUtils
@@ -247,9 +248,18 @@ class ContextMenuActionProvider(
         for (arg in hookArgs) {
             if (arg == null) continue
             extractFMessagesFromObject(arg, found, 0)
-            if (arg is View && found.isEmpty()) {
+            if (arg is View) {
                 for (fm in extractFMessagesFromViewHierarchy(arg)) {
                     putFMessage(found, fm)
+                }
+            } else {
+                val argPkg = arg.javaClass.name
+                if (!arg.javaClass.isPrimitive &&
+                    !argPkg.startsWith("java.") &&
+                    !argPkg.startsWith("android.") &&
+                    !argPkg.startsWith("androidx.")
+                ) {
+                    extractFMessagesFromHolderFields(arg, found)
                 }
             }
         }
@@ -479,7 +489,7 @@ class ContextMenuActionProvider(
         val collected = LinkedHashMap<String, FMessageWpp>()
         var cur: Any? = startView
         var hops = 0
-        while (cur is View && hops < 10) {
+        while (cur is View && hops < 12) {
             val clsName = cur.javaClass.name
             if (cur is AdapterView<*> ||
                 clsName.contains("RecyclerView") ||
@@ -489,32 +499,64 @@ class ContextMenuActionProvider(
                 break
             }
 
-            // 1. Try standard getFMessage() method on row views (ConversationRow / MediaAlbum row)
+            // 0. Check ConversationItemListener bound view map
+            runCatching {
+                ConversationItemListener.listItems[cur]?.message?.let { putFMessage(collected, it) }
+            }
+
+            // 1. Try standard getFMessage() / getFMessages() and any 0-arg methods returning FMessage or Collection<FMessage>
             runCatching {
                 val obj = ReflectionUtils.callMethod(cur, "getFMessage")
-                if (obj != null && FMessageWpp.TYPE.isInstance(obj)) {
-                    putFMessage(collected, FMessageWpp(obj))
-                }
+                extractFMessagesFromObject(obj, collected, 0)
+            }
+            runCatching {
+                val listObj = ReflectionUtils.callMethod(cur, "getFMessages")
+                extractFMessagesFromObject(listObj, collected, 0)
             }
 
             // 2. Try View tag (either FMessage or MessageKey)
             cur.tag?.let { tagObj ->
-                if (FMessageWpp.TYPE.isInstance(tagObj)) {
-                    runCatching { putFMessage(collected, FMessageWpp(tagObj)) }
-                } else if (FMessageWpp.Key.TYPE.isInstance(tagObj)) {
-                    runCatching {
-                        FMessageWpp.Key(tagObj).fMessage?.let { putFMessage(collected, it) }
-                    }
-                }
+                extractFMessagesFromObject(tagObj, collected, 0)
             }
 
-            // 3. Inspect row fields (captures Album's List<FMessage> on ConversationRowAlbum!)
-            extractFMessagesFromHolderFields(cur, collected, stopAtAndroidView = true)
+            // 3. Inspect row fields up the full ConversationRowAlbum hierarchy (including 1-level helper holders)
+            extractFMessagesFromHolderFields(cur, collected, stopAtAndroidView = true, holderDepth = 0)
+
+            // 4. If obfuscated row view still didn't yield an album list, check 0-arg methods returning FMessage or Collection
+            if (collected.size <= 1) {
+                extractFMessagesFromZeroArgMethods(cur, collected)
+            }
 
             cur = cur.parent
             hops++
         }
         return collected.values.toList()
+    }
+
+    private fun extractFMessagesFromZeroArgMethods(view: View, out: MutableMap<String, FMessageWpp>) {
+        var cls: Class<*>? = view.javaClass
+        var depth = 0
+        while (cls != null && cls != View::class.java && cls != ViewGroup::class.java && depth < 10) {
+            val pkgName = cls.name
+            if (pkgName.startsWith("android.") || pkgName.startsWith("androidx.") || pkgName.startsWith("java.")) {
+                break
+            }
+            for (m in cls.declaredMethods) {
+                if (m.parameterCount != 0) continue
+                val rType = m.returnType
+                if (rType == Void.TYPE || rType.isPrimitive) continue
+                val relevant = FMessageWpp.TYPE.isAssignableFrom(rType) ||
+                    Collection::class.java.isAssignableFrom(rType)
+                if (!relevant) continue
+                runCatching {
+                    m.isAccessible = true
+                    val res = m.invoke(view)
+                    extractFMessagesFromObject(res, out, 1)
+                }
+            }
+            cls = cls.superclass
+            depth++
+        }
     }
 
     private fun extractSelectedFMessagesFromActivity(activity: Activity): List<FMessageWpp> {
@@ -546,11 +588,13 @@ class ContextMenuActionProvider(
     private fun extractFMessagesFromHolderFields(
         holder: Any,
         out: MutableMap<String, FMessageWpp>,
-        stopAtAndroidView: Boolean = false
+        stopAtAndroidView: Boolean = false,
+        holderDepth: Int = 0
     ) {
+        if (holderDepth > 1) return
         var cls: Class<*>? = holder.javaClass
         var depth = 0
-        while (cls != null && cls != Any::class.java && depth < 6) {
+        while (cls != null && cls != Any::class.java && depth < 12) {
             if (stopAtAndroidView && (cls == View::class.java || cls == ViewGroup::class.java)) {
                 break
             }
@@ -561,15 +605,29 @@ class ContextMenuActionProvider(
             for (field in cls.declaredFields) {
                 val fType = field.type
                 if (fType.isPrimitive) continue
-                val mayHoldFMessage = FMessageWpp.TYPE.isAssignableFrom(fType) ||
-                    Collection::class.java.isAssignableFrom(fType) ||
+                val fTypeName = fType.name
+                val isDirectOrInterfaceMatch = FMessageWpp.TYPE.isAssignableFrom(fType) ||
+                    FMessageWpp.Key.TYPE.isAssignableFrom(fType) ||
+                    (fType != Any::class.java && fType.isInterface && fType.isAssignableFrom(FMessageWpp.TYPE))
+                val isContainer = Collection::class.java.isAssignableFrom(fType) ||
                     Map::class.java.isAssignableFrom(fType) ||
                     fType.isArray
-                if (!mayHoldFMessage) continue
+                val isNestedWhatsappHolder = holderDepth == 0 &&
+                    !View::class.java.isAssignableFrom(fType) &&
+                    !fTypeName.startsWith("java.") &&
+                    !fTypeName.startsWith("android.") &&
+                    !fTypeName.startsWith("androidx.")
+
+                if (!isDirectOrInterfaceMatch && !isContainer && !isNestedWhatsappHolder) continue
+
                 runCatching {
                     field.isAccessible = true
-                    val value = field.get(holder)
-                    extractFMessagesFromObject(value, out, 1)
+                    val value = field.get(holder) ?: return@runCatching
+                    if (isDirectOrInterfaceMatch || isContainer) {
+                        extractFMessagesFromObject(value, out, 1)
+                    } else if (isNestedWhatsappHolder && out.size <= 1) {
+                        extractFMessagesFromHolderFields(value, out, stopAtAndroidView = false, holderDepth = holderDepth + 1)
+                    }
                 }
             }
             cls = cls.superclass
@@ -587,36 +645,52 @@ class ContextMenuActionProvider(
             runCatching { putFMessage(out, FMessageWpp(obj)) }
             return
         }
+        if (FMessageWpp.Key.TYPE.isInstance(obj)) {
+            runCatching {
+                FMessageWpp.Key(obj).fMessage?.let { putFMessage(out, it) }
+            }
+            return
+        }
         when (obj) {
             is Collection<*> -> {
-                if (obj.isEmpty() || obj.size > 30) return
-                val nonNull = obj.filterNotNull()
-                if (nonNull.isEmpty() || !nonNull.all { FMessageWpp.TYPE.isInstance(it) }) return
-                val wrapped = nonNull.mapNotNull { runCatching { FMessageWpp(it) }.getOrNull() }
+                if (obj.isEmpty() || obj.size > 300) return
+                val wrapped = wrapElementsAsFMessages(obj)
                 if (isCoherentAlbumOrSelection(wrapped)) {
                     wrapped.forEach { putFMessage(out, it) }
                 }
             }
             is Array<*> -> {
-                if (obj.isEmpty() || obj.size > 30) return
-                val nonNull = obj.filterNotNull()
-                if (nonNull.isEmpty() || !nonNull.all { FMessageWpp.TYPE.isInstance(it) }) return
-                val wrapped = nonNull.mapNotNull { runCatching { FMessageWpp(it) }.getOrNull() }
+                if (obj.isEmpty() || obj.size > 300) return
+                val wrapped = wrapElementsAsFMessages(obj.asList())
                 if (isCoherentAlbumOrSelection(wrapped)) {
                     wrapped.forEach { putFMessage(out, it) }
                 }
             }
             is Map<*, *> -> {
-                if (obj.isEmpty() || obj.size > 20) return
-                val values = obj.values.filterNotNull()
-                if (values.isNotEmpty() && values.all { FMessageWpp.TYPE.isInstance(it) }) {
-                    val wrapped = values.mapNotNull { runCatching { FMessageWpp(it) }.getOrNull() }
-                    if (isCoherentAlbumOrSelection(wrapped)) {
-                        wrapped.forEach { putFMessage(out, it) }
+                if (obj.isEmpty() || obj.size > 300) return
+                val fromValues = wrapElementsAsFMessages(obj.values)
+                if (fromValues.isNotEmpty() && isCoherentAlbumOrSelection(fromValues)) {
+                    fromValues.forEach { putFMessage(out, it) }
+                } else {
+                    val fromKeys = wrapElementsAsFMessages(obj.keys)
+                    if (fromKeys.isNotEmpty() && isCoherentAlbumOrSelection(fromKeys)) {
+                        fromKeys.forEach { putFMessage(out, it) }
                     }
                 }
             }
         }
+    }
+
+    private fun wrapElementsAsFMessages(items: Iterable<*>): List<FMessageWpp> {
+        val nonNull = items.filterNotNull()
+        if (nonNull.isEmpty()) return emptyList()
+        if (nonNull.all { FMessageWpp.TYPE.isInstance(it) }) {
+            return nonNull.mapNotNull { runCatching { FMessageWpp(it) }.getOrNull() }
+        }
+        if (nonNull.all { FMessageWpp.Key.TYPE.isInstance(it) }) {
+            return nonNull.mapNotNull { runCatching { FMessageWpp.Key(it).fMessage }.getOrNull() }
+        }
+        return emptyList()
     }
 
     private fun isCoherentAlbumOrSelection(items: List<FMessageWpp>): Boolean {

@@ -120,7 +120,19 @@ class MessageHistoryStore private constructor(context: Context) {
             hideSeenChangeListener = listener
         }
 
+        @JvmStatic
+        fun resetInstance() {
+            synchronized(this) {
+                runCatching { mInstance?.db?.close() }
+                mInstance = null
+            }
+        }
+    }
 
+    fun checkpointWal() {
+        runCatching {
+            db.openHelper.writableDatabase.query("PRAGMA wal_checkpoint(TRUNCATE)").close()
+        }
     }
 
     fun insertMessage(id: Long, message: String, timestamp: Long) {
@@ -149,17 +161,44 @@ class MessageHistoryStore private constructor(context: Context) {
     }
 
     fun recordEditMessageAsync(id: Long, message: String, timestamp: Long) {
+        if (id <= 0L || message.isBlank()) return
         Utils.databaseExecutor.execute {
             try {
                 val originalMessage = MessageStore.getInstance().getCurrentMessageByID(id)
-                if (getMessages(id) == null) {
-                    insertMessage(id, originalMessage, 0)
-                }
-                insertMessage(id, message, timestamp)
+                recordEditTransitionSync(id, originalMessage, message, timestamp)
             } catch (t: Throwable) {
                 YukiLog.log(t)
             }
         }
+    }
+
+    fun recordEditTransitionAsync(id: Long, oldMessage: String?, newMessage: String, timestamp: Long) {
+        if (id <= 0L || newMessage.isBlank()) return
+        Utils.databaseExecutor.execute {
+            try {
+                recordEditTransitionSync(id, oldMessage, newMessage, timestamp)
+            } catch (t: Throwable) {
+                YukiLog.log(t)
+            }
+        }
+    }
+
+    @Synchronized
+    private fun recordEditTransitionSync(id: Long, oldMessage: String?, newMessage: String, timestamp: Long) {
+        if (id <= 0L) return
+        val cleanNew = newMessage.trim()
+        if (cleanNew.isEmpty()) return
+        val cleanOld = oldMessage?.trim().orEmpty()
+
+        val existing = getMessages(id)
+        if (existing != null && existing.lastOrNull()?.message?.trim() == cleanNew) {
+            return
+        }
+        if (existing == null && cleanOld.isNotEmpty() && cleanOld != cleanNew) {
+            insertMessage(id, cleanOld, 0L)
+        }
+        val effectiveTs = if (timestamp > 0L) timestamp else System.currentTimeMillis()
+        insertMessage(id, cleanNew, effectiveTs)
     }
 
     fun getMessages(v: Long): ArrayList<MessageItem>? {

@@ -17,6 +17,7 @@ import com.wmods.wppenhacer.App
 import com.wmods.wppenhacer.BuildConfig
 import com.wmods.wppenhacer.R
 import com.wmods.wppenhacer.UpdateChecker
+import com.wmods.wppenhacer.utils.MessageHistoryBackupManager
 import com.wmods.wppenhacer.xposed.core.components.AlertDialogWpp
 import com.wmods.wppenhacer.xposed.core.components.FMessageWpp
 import com.wmods.wppenhacer.xposed.core.components.FStatusWpp
@@ -42,6 +43,7 @@ object FeatureLoader : YukiBaseHooker() {
 
     const val PACKAGE_WPP = "com.whatsapp"
     const val PACKAGE_BUSINESS = "com.whatsapp.w4b"
+    const val PREF_STRICT_VERSION_LOCK = "strict_version_lock"
 
     private const val UPDATE_CHECK_COOLDOWN_MS = 6 * 60 * 60 * 1000L
     private const val HOME_ACTIVITY = "HomeActivity"
@@ -84,7 +86,6 @@ object FeatureLoader : YukiBaseHooker() {
         sourceDir: String,
         versionName: String
     ) {
-        check(Unobfuscator.initWithPath(sourceDir)) { "Unobfuscator not initialized" }
         mApp = application
         Utils.appClassLoader = loader
         initializeModuleContext(application)
@@ -92,6 +93,40 @@ object FeatureLoader : YukiBaseHooker() {
         val pref = createPreferences(application)
         Feature.DEBUG = pref.getBoolean("enablelogs", true)
         Utils.xprefs = pref
+        currentVersion = versionName
+
+        supportedVersions = runCatching {
+            moduleContext.resources.getStringArray(supportedVersionsRes(application)).toList()
+        }.getOrElse {
+            application.resources.getStringArray(supportedVersionsRes(application)).toList()
+        }
+
+        val isSupported = supportedVersions.any { versionName.startsWith(it.replace(".xx", "")) }
+        val strictLockEnabled = if (pref.contains(PREF_STRICT_VERSION_LOCK)) {
+            pref.getBoolean(PREF_STRICT_VERSION_LOCK, true)
+        } else {
+            !pref.getBoolean("bypass_version_check", false)
+        }
+
+        // Master Version Gate: if WhatsApp version is unsupported and strict lock is active,
+        // ZERO mod hooks, ZERO spoofer, ZERO DexKit, and ZERO features are loaded.
+        if (!isSupported && strictLockEnabled) {
+            YukiLog.log("WA-NI-ULTRA bloqueado: versão do WhatsApp não suportada ($versionName)")
+            ModuleReceivers.register(application)
+            ModuleReceivers.sendEnabledBroadcast(application, blockedByVersion = true)
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                runCatching {
+                    Toast.makeText(
+                        application,
+                        "WA-NI-ULTRA desativado: WhatsApp $versionName não suportado.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+            return
+        }
+
+        check(Unobfuscator.initWithPath(sourceDir)) { "Unobfuscator not initialized" }
 
         if (pref.getBoolean("bootloader_spoofer_custom", false)) {
             HookBL.hook(this, loader, pref)
@@ -99,9 +134,7 @@ object FeatureLoader : YukiBaseHooker() {
         }
 
         YukiLog.log(versionName)
-        currentVersion = versionName
         CrashHandler.install(application, versionName)
-        supportedVersions = application.resources.getStringArray(supportedVersionsRes(application)).toList()
         application.registerActivityLifecycleCallbacks(WaCallback())
         ModuleReceivers.register(application)
 
@@ -114,7 +147,7 @@ object FeatureLoader : YukiBaseHooker() {
 
         initComponents(loader, pref)
         loadFeatures(loader, pref, versionName)
-        ModuleReceivers.sendEnabledBroadcast(application)
+        ModuleReceivers.sendEnabledBroadcast(application, blockedByVersion = false)
 
         YukiLog.log("Loaded Hooks in ${System.currentTimeMillis() - startTime}ms")
     }
@@ -152,15 +185,15 @@ object FeatureLoader : YukiBaseHooker() {
         val isSupported = supportedVersions.any { versionName.startsWith(it.replace(".xx", "")) }
         if (isSupported) return
 
-        disableExpirationVersion(application.classLoader)
-        if (!pref.getBoolean("bypass_version_check", false)) {
-            throw Exception(
-                """
-                Unsupported version: $versionName
-                Only the function of ignoring the expiration of the WhatsApp version has been applied!
-                """.trimIndent()
-            )
+        val strictLockEnabled = if (pref.contains(PREF_STRICT_VERSION_LOCK)) {
+            pref.getBoolean(PREF_STRICT_VERSION_LOCK, true)
+        } else {
+            !pref.getBoolean("bypass_version_check", false)
         }
+        if (strictLockEnabled) {
+            throw Exception("Unsupported version: $versionName")
+        }
+        disableExpirationVersion(application.classLoader)
     }
 
     @JvmStatic
@@ -194,6 +227,9 @@ object FeatureLoader : YukiBaseHooker() {
             if (type != WppCore.ActivityChangeState.ChangeType.RESUMED) return@addListenerActivity
             PluginLoadingNotifier.dismissLeftover()
             askRestartIfNeeded(activity)
+            if (activity.javaClass.simpleName == HOME_ACTIVITY) {
+                MessageHistoryBackupManager.checkAndRunScheduledBackupInHost(activity.application, pref)
+            }
             if (App.isOriginalPackage && pref.getBoolean("update_check", true)) {
                 scheduleUpdateCheck(activity)
             }

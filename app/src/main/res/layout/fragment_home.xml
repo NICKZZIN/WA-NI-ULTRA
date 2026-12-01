@@ -471,6 +471,20 @@
                             android:alpha="0.4"
                             android:background="?android:attr/listDivider" />
 
+                        <com.google.android.material.materialswitch.MaterialSwitch
+                            android:id="@+id/switchStrictVersionLock"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="@string/strict_version_lock_title" />
+
+                        <com.google.android.material.textview.MaterialTextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginBottom="@dimen/spacing_small"
+                            android:text="@string/strict_version_lock_sum"
+                            android:textAppearance="?textAppearanceBodySmall"
+                            android:textColor="?colorOnSurfaceVariant" />
+
                         <com.google.android.material.textview.MaterialTextView
                             android:id="@+id/list_wpp_title"
                             style="@style/DeviceInfoDialogLabel"
