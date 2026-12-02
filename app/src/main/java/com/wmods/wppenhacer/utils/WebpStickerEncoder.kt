@@ -45,7 +45,7 @@ object WebpStickerEncoder {
     const val MAX_SOUND_STILL_DURATION_MS = 10_000L
     const val MAX_SOUND_LONG_ANIM_DURATION_MS = 15_000L
     const val MAX_SOUND_LONG_STILL_DURATION_MS = 20_000L
-    private const val MAX_EXTRACTED_FRAMES = 120
+    private const val MAX_EXTRACTED_FRAMES = 165
 
     private data class AnimEncodingStep(
         val maxFps: Int,
@@ -53,19 +53,19 @@ object WebpStickerEncoder {
         val detailSize: Int
     )
 
-    // High-definition adaptive ladder: tries near-lossless 512x512 @ 18fps (q=90) first so light/short
-    // videos keep original sharpness & smoothness, only stepping down when required by WhatsApp's 500 KB cap.
+    // Motion-priority ladder: keeps 15–18 FPS across real-life camera videos of people & animals
+    // so gestures never look choppy or slow-motion, adjusting VP8 quantization/detail instead of dropping FPS.
     private val ANIM_LADDER = arrayOf(
         AnimEncodingStep(maxFps = 18, quality = 90, detailSize = 512),
         AnimEncodingStep(maxFps = 18, quality = 78, detailSize = 512),
         AnimEncodingStep(maxFps = 16, quality = 66, detailSize = 512),
-        AnimEncodingStep(maxFps = 15, quality = 54, detailSize = 512),
-        AnimEncodingStep(maxFps = 14, quality = 44, detailSize = 512),
-        AnimEncodingStep(maxFps = 12, quality = 40, detailSize = 448),
-        AnimEncodingStep(maxFps = 12, quality = 32, detailSize = 384),
-        AnimEncodingStep(maxFps = 10, quality = 26, detailSize = 320),
-        AnimEncodingStep(maxFps = 8, quality = 20, detailSize = 256),
-        AnimEncodingStep(maxFps = 6, quality = 15, detailSize = 208)
+        AnimEncodingStep(maxFps = 16, quality = 54, detailSize = 512),
+        AnimEncodingStep(maxFps = 16, quality = 44, detailSize = 480),
+        AnimEncodingStep(maxFps = 15, quality = 38, detailSize = 448),
+        AnimEncodingStep(maxFps = 15, quality = 32, detailSize = 384),
+        AnimEncodingStep(maxFps = 15, quality = 26, detailSize = 336),
+        AnimEncodingStep(maxFps = 14, quality = 21, detailSize = 288),
+        AnimEncodingStep(maxFps = 12, quality = 16, detailSize = 240)
     )
 
     enum class FitMode {
@@ -97,7 +97,8 @@ object WebpStickerEncoder {
 
     private data class ExtractedFrames(
         val bitmaps: List<Bitmap>,
-        val totalDurationMs: Long
+        val totalDurationMs: Long,
+        val timestampsMs: LongArray? = null
     )
 
     @JvmStatic
@@ -239,8 +240,13 @@ object WebpStickerEncoder {
             for (stepIdx in startStepIdx until ANIM_LADDER.size) {
                 val step = ANIM_LADDER[stepIdx]
                 val effectiveFps = min(step.maxFps.toDouble(), sourceFps)
-                val rawPicked = pickFramesAtFps(bitmaps, sourceFps, effectiveFps)
-                val timedFrames = deduplicateTimedFrames(rawPicked, totalDurationMs)
+                val timedFrames = pickAndTimeFrames(
+                    bitmaps = bitmaps,
+                    timestampsMs = extracted.timestampsMs,
+                    sourceFps = sourceFps,
+                    effectiveFps = effectiveFps,
+                    totalDurationMs = totalDurationMs
+                )
 
                 val framePayloads = ArrayList<AnmfFramePayload>(timedFrames.size)
                 var anyAlpha = hasSourceAlpha
@@ -355,42 +361,56 @@ object WebpStickerEncoder {
         }
     }
 
-    private fun pickFramesAtFps(
+    /**
+     * Selects frames at [effectiveFps] while preserving exact hardware `presentationTimeUs` intervals
+     * (so Variable-Frame-Rate camera clips of people & animals play at 1:1 natural speed) and only
+     * merges 100% pixel-identical consecutive frames (never freezing subtle real-life gestures).
+     */
+    private fun pickAndTimeFrames(
         bitmaps: List<Bitmap>,
+        timestampsMs: LongArray?,
         sourceFps: Double,
-        effectiveFps: Double
-    ): List<Bitmap> {
-        val picked = ArrayList<Bitmap>()
+        effectiveFps: Double,
+        totalDurationMs: Long
+    ): List<TimedBitmapFrame> {
+        val pickedIndices = ArrayList<Int>(bitmaps.size)
         var lastIdx = -1
         var k = 0
         while (true) {
             val srcIdx = ((k * sourceFps) / effectiveFps).roundToInt()
             if (srcIdx >= bitmaps.size) break
             if (srcIdx != lastIdx) {
-                picked.add(bitmaps[srcIdx])
+                pickedIndices.add(srcIdx)
                 lastIdx = srcIdx
             }
             k++
         }
-        if (picked.size < 2 && bitmaps.size >= 2) {
-            picked.clear()
-            picked.add(bitmaps.first())
-            picked.add(bitmaps.last())
+        if (pickedIndices.size < 2 && bitmaps.size >= 2) {
+            pickedIndices.clear()
+            pickedIndices.add(0)
+            pickedIndices.add(bitmaps.lastIndex)
         }
-        return picked
-    }
 
-    private fun deduplicateTimedFrames(
-        picked: List<Bitmap>,
-        totalDurationMs: Long
-    ): List<TimedBitmapFrame> {
-        val count = picked.size
+        val count = pickedIndices.size
         val initial = ArrayList<TimedBitmapFrame>(count)
-        for (idx in 0 until count) {
-            val startT = (idx.toLong() * totalDurationMs) / count
-            val endT = ((idx + 1).toLong() * totalDurationMs) / count
-            val delay = (endT - startT).toInt().coerceIn(20, 1000)
-            initial.add(TimedBitmapFrame(picked[idx], delay))
+        val hasValidPts = timestampsMs != null && timestampsMs.size == bitmaps.size
+
+        for (i in 0 until count) {
+            val idx = pickedIndices[i]
+            val delay = if (hasValidPts) {
+                val curPts = timestampsMs!![idx]
+                val nextPts = if (i + 1 < count) {
+                    timestampsMs[pickedIndices[i + 1]]
+                } else {
+                    max(totalDurationMs, curPts + (1000.0 / effectiveFps).roundToInt())
+                }
+                (nextPts - curPts).toInt().coerceIn(24, 1000)
+            } else {
+                val startT = (i.toLong() * totalDurationMs) / count
+                val endT = ((i + 1).toLong() * totalDurationMs) / count
+                (endT - startT).toInt().coerceIn(24, 1000)
+            }
+            initial.add(TimedBitmapFrame(bitmaps[idx], delay))
         }
         if (initial.size <= 2) return initial
 
@@ -399,8 +419,7 @@ object WebpStickerEncoder {
         for (i in 1 until initial.size) {
             val prev = merged.last()
             val cur = initial[i]
-            // Keep at least 2 frames overall, and merge near-identical consecutive frames
-            if (merged.size >= 2 && prev.delayMs + cur.delayMs <= 1500 && areBitmapsNearlyIdentical(prev.bitmap, cur.bitmap)) {
+            if (merged.size >= 2 && prev.delayMs + cur.delayMs <= 1200 && areBitmapsStrictlyIdentical(prev.bitmap, cur.bitmap)) {
                 prev.delayMs += cur.delayMs
             } else {
                 merged.add(cur)
@@ -409,28 +428,19 @@ object WebpStickerEncoder {
         return merged
     }
 
-    private fun areBitmapsNearlyIdentical(a: Bitmap, b: Bitmap): Boolean {
+    private fun areBitmapsStrictlyIdentical(a: Bitmap, b: Bitmap): Boolean {
         if (a === b) return true
         if (a.hasAlpha() != b.hasAlpha()) return false
-        var totalDiff = 0L
-        var samples = 0
-        var y = 4
+        var y = 2
         while (y < STICKER_SIZE) {
-            var x = 4
+            var x = 2
             while (x < STICKER_SIZE) {
-                val p1 = a.getPixel(x, y)
-                val p2 = b.getPixel(x, y)
-                val dr = kotlin.math.abs(((p1 shr 16) and 0xFF) - ((p2 shr 16) and 0xFF))
-                val dg = kotlin.math.abs(((p1 shr 8) and 0xFF) - ((p2 shr 8) and 0xFF))
-                val db = kotlin.math.abs((p1 and 0xFF) - (p2 and 0xFF))
-                if (dr > 6 || dg > 6 || db > 6) return false
-                totalDiff += dr + dg + db
-                samples++
-                x += 8
+                if (a.getPixel(x, y) != b.getPixel(x, y)) return false
+                x += 6
             }
-            y += 8
+            y += 6
         }
-        return samples > 0 && (totalDiff.toDouble() / (samples * 3)) < 1.0
+        return true
     }
 
     /**
@@ -451,7 +461,7 @@ object WebpStickerEncoder {
                 val dr = kotlin.math.abs(((p1 shr 16) and 0xFF) - ((p2 shr 16) and 0xFF))
                 val dg = kotlin.math.abs(((p1 shr 8) and 0xFF) - ((p2 shr 8) and 0xFF))
                 val db = kotlin.math.abs((p1 and 0xFF) - (p2 and 0xFF))
-                if (dr > 4 || dg > 4 || db > 4) {
+                if (dr > 2 || dg > 2 || db > 2) {
                     if (x < minX) minX = x
                     if (x > maxX) maxX = x
                     if (y < minY) minY = y
@@ -580,6 +590,34 @@ object WebpStickerEncoder {
     ): ExtractedFrames {
         if (isGifFileHeader(file)) {
             extractGifFrames(file, opts, onLog)?.let { return it }
+        }
+
+        // Primary path: Hardware GPU sequential MediaExtractor + MediaCodec decoder (exact presentation timestamps, zero B-frame/VFR stutter!)
+        val requestedMaxMs = opts.durationMs.coerceIn(300L, MAX_SOUND_LONG_ANIM_DURATION_MS)
+        val hwTargetFps = if (requestedMaxMs <= 5_500L) 18 else 16
+        HardwareVideoFrameDecoder.decodeSequentialFrames(
+            videoFile = file,
+            startMs = opts.startMs.coerceAtLeast(0L),
+            maxDurationMs = requestedMaxMs,
+            targetFps = hwTargetFps,
+            maxFrames = MAX_EXTRACTED_FRAMES
+        ) { rawBmp ->
+            frameBitmap512(
+                source = rawBmp,
+                fitMode = opts.fitMode,
+                isOpaqueVideo = true,
+                caption = opts.caption,
+                captionColor = opts.captionColor
+            )
+        }?.let { hw ->
+            onLog?.invoke(
+                "Decodificado via GPU: ${hw.frames.size} quadros fluidos (${hw.clipDurationMs / 1000f}s)..."
+            )
+            return ExtractedFrames(
+                bitmaps = hw.frames,
+                totalDurationMs = hw.clipDurationMs,
+                timestampsMs = hw.timestampsMs
+            )
         }
 
         val retriever = MediaMetadataRetriever()

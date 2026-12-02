@@ -29,10 +29,12 @@ class UpdateChecker(private val mActivity: Activity) : Runnable {
         private const val LATEST_RELEASE_API =
             "https://api.github.com/repos/$REPO_SLUG/releases/latest"
         private const val LATEST_COMMIT_API =
-            "https://api.github.com/repos/$REPO_SLUG/commits/master"
+            "https://api.github.com/repos/$REPO_SLUG/commits/main"
         const val GITHUB_RELEASES_URL = "https://github.com/$REPO_SLUG/releases"
         const val GITHUB_ACTIONS_URL = "https://github.com/$REPO_SLUG/actions"
         const val TELEGRAM_UPDATE_URL = "https://t.me/NickC137"
+
+        private val SEMVER_REGEX = Regex("(\\d+)\\.(\\d+)\\.(\\d+)")
 
         private val httpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
@@ -48,34 +50,59 @@ class UpdateChecker(private val mActivity: Activity) : Runnable {
             .header("Accept", "application/vnd.github+json")
             .build()
 
+        private fun parseSemver(text: String): IntArray? {
+            val m = SEMVER_REGEX.find(text) ?: return null
+            return intArrayOf(
+                m.groupValues[1].toIntOrNull() ?: 0,
+                m.groupValues[2].toIntOrNull() ?: 0,
+                m.groupValues[3].toIntOrNull() ?: 0
+            )
+        }
+
+        private fun compareSemver(a: IntArray, b: IntArray): Int {
+            for (i in 0..2) {
+                if (a[i] != b[i]) return a[i].compareTo(b[i])
+            }
+            return 0
+        }
+
         @JvmStatic
-        fun checkLatest(currentVersionName: String): UpdateResult? {
-            // 1. Try latest published GitHub Release first
+        @JvmOverloads
+        fun checkLatest(currentVersionName: String, installedTimestampMs: Long = 0L): UpdateResult? {
+            val localVer = parseSemver(currentVersionName)
+
+            // 1. Try latest published GitHub Release first (only treat as newer if remote semver > local semver!)
             httpClient.newCall(buildGithubRequest(LATEST_RELEASE_API)).execute().use { response ->
                 if (response.isSuccessful) {
                     val release = JSONObject(response.body.string())
                     val tagName = release.optString("tag_name", "").trim()
                     if (tagName.isNotEmpty()) {
+                        val remoteVer = parseSemver(tagName)
                         val hashPart = tagName.substringAfterLast("-", "").trim()
                         val compareToken = hashPart.ifEmpty { tagName }
-                        val isNew = !currentVersionName.contains(compareToken, ignoreCase = true)
-                        return UpdateResult(
-                            versionLabel = tagName,
-                            hash = compareToken,
-                            changelog = release.optString("body", "").trim()
-                                .ifEmpty { "Release $tagName" },
-                            publishedAt = release.optString("published_at", ""),
-                            downloadUrl = release.optString("html_url", GITHUB_RELEASES_URL)
-                                .ifBlank { GITHUB_RELEASES_URL },
-                            isNewVersion = isNew
-                        )
+                        val isNew = when {
+                            localVer != null && remoteVer != null -> compareSemver(remoteVer, localVer) > 0
+                            else -> !currentVersionName.contains(compareToken, ignoreCase = true)
+                        }
+                        if (isNew || (localVer != null && remoteVer != null && compareSemver(remoteVer, localVer) == 0)) {
+                            return UpdateResult(
+                                versionLabel = tagName,
+                                hash = compareToken,
+                                changelog = release.optString("body", "").trim()
+                                    .ifEmpty { "Release $tagName" },
+                                publishedAt = release.optString("published_at", ""),
+                                downloadUrl = release.optString("html_url", GITHUB_RELEASES_URL)
+                                    .ifBlank { GITHUB_RELEASES_URL },
+                                isNewVersion = isNew
+                            )
+                        }
                     }
                 } else if (response.code != 404) {
                     return null
                 }
             }
 
-            // 2. Fallback when repository has no published Releases yet: compare master HEAD commit
+            // 2. Fallback: compare main HEAD commit (only newer if version in commit > localVer, or newer than install time)
             httpClient.newCall(buildGithubRequest(LATEST_COMMIT_API)).execute().use { response ->
                 if (!response.isSuccessful) return null
                 val commitRoot = JSONObject(response.body.string())
@@ -85,10 +112,19 @@ class UpdateChecker(private val mActivity: Activity) : Runnable {
                 val commitObj = commitRoot.optJSONObject("commit")
                 val message = commitObj?.optString("message", "")?.trim().orEmpty()
                 val date = commitObj?.optJSONObject("committer")?.optString("date", "").orEmpty()
-                val isNew = !currentVersionName.contains(sha8, ignoreCase = true) &&
-                    currentVersionName != "UNKNOWN"
+                val commitEpochMs = parseIsoEpochMs(date)
+                val commitSemver = parseSemver(message)
+
+                val hashAlreadyInstalled = currentVersionName.contains(sha8, ignoreCase = true) ||
+                    currentVersionName.contains("UNKNOWN", ignoreCase = true)
+                val isNew = when {
+                    hashAlreadyInstalled -> false
+                    localVer != null && commitSemver != null -> compareSemver(commitSemver, localVer) > 0
+                    installedTimestampMs > 0L && commitEpochMs > 0L -> commitEpochMs > (installedTimestampMs + 300_000L)
+                    else -> false
+                }
                 return UpdateResult(
-                    versionLabel = sha8,
+                    versionLabel = commitSemver?.joinToString(".")?.let { "v$it ($sha8)" } ?: sha8,
                     hash = sha8,
                     changelog = message.ifEmpty { "Commit $sha8" },
                     publishedAt = date,
@@ -96,6 +132,16 @@ class UpdateChecker(private val mActivity: Activity) : Runnable {
                     isNewVersion = isNew
                 )
             }
+        }
+
+        private fun parseIsoEpochMs(iso: String): Long {
+            if (iso.isBlank()) return 0L
+            return runCatching {
+                val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                    timeZone = java.util.TimeZone.getTimeZone("UTC")
+                }
+                fmt.parse(iso)?.time ?: 0L
+            }.getOrDefault(0L)
         }
     }
 
@@ -108,7 +154,7 @@ class UpdateChecker(private val mActivity: Activity) : Runnable {
                 return
             }
             val currentVersion = packageInfo.versionName.orEmpty()
-            val result = checkLatest(currentVersion) ?: return
+            val result = checkLatest(currentVersion, packageInfo.lastUpdateTime) ?: return
             val isIgnored = WppCore.getPrivString("ignored_version", "") == result.hash
 
             if (result.isNewVersion && !isIgnored) {

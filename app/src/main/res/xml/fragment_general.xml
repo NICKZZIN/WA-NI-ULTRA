@@ -76,12 +76,6 @@
             app:title="@string/verbose_logs" />
 
         <rikka.material.preference.MaterialSwitchPreference
-            app:defaultValue="false"
-            app:key="bypass_version_check"
-            app:summary="@string/disable_version_check_sum"
-            app:title="@string/disable_version_check" />
-
-        <rikka.material.preference.MaterialSwitchPreference
             android:summary="@string/bootloader_spoofer_sum"
             android:title="@string/custom_keybox"
             app:key="bootloader_spoofer_custom" />

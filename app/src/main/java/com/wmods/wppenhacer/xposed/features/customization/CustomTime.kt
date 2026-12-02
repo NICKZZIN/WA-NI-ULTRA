@@ -12,12 +12,20 @@ import java.util.Locale
 class CustomTime(loader: ClassLoader, preferences: SharedPreferences) :
     Feature(loader, preferences) {
 
-    @Throws(Exception::class)
     override fun doHook() {
         val secondsToTime = xprefs.getBoolean("segundos", false)
         val ampm = xprefs.getBoolean("ampm", false)
-        val secondsToTimeMethod = Unobfuscator.loadTimeToSecondsMethod(classLoader)
         val textInHour = xprefs.getString("text_in_hour", "[TIME]") ?: "[TIME]"
+        val defaultTimeTemplate = textInHour.isBlank() || textInHour == "[TIME]"
+
+        if (!secondsToTime && !ampm && defaultTimeTemplate) return
+
+        val secondsToTimeMethod = runCatching {
+            Unobfuscator.loadTimeToSecondsMethod(classLoader)
+        }.onFailure {
+            logDebug("CustomTime method not found on this build", it)
+        }.getOrNull() ?: return
+
         val pattern = if (ampm) {
             if (secondsToTime) "hh:mm:ss a" else "hh:mm a"
         } else {
@@ -25,13 +33,12 @@ class CustomTime(loader: ClassLoader, preferences: SharedPreferences) :
         }
         val formatter = DateTimeFormatter.ofPattern(pattern, Locale.US)
             .withZone(ZoneId.systemDefault())
-        val defaultTimeTemplate = textInHour == "[TIME]"
         val hasTimeToken = textInHour.contains("[TIME]")
 
         logDebug(Unobfuscator.getMethodDescriptor(secondsToTimeMethod))
         secondsToTimeMethod.hook {
             after {
-                val calendar = args[1] as Calendar
+                val calendar = args.firstOrNull { it is Calendar } as? Calendar ?: return@after
                 val formattedHour = formatter.format(Instant.ofEpochMilli(calendar.timeInMillis))
                 result = when {
                     defaultTimeTemplate -> formattedHour
@@ -39,7 +46,6 @@ class CustomTime(loader: ClassLoader, preferences: SharedPreferences) :
                     textInHour.isNotEmpty() -> "$textInHour $formattedHour"
                     else -> formattedHour
                 }
-
             }
         }
     }

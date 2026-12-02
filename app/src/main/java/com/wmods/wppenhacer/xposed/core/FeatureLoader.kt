@@ -102,16 +102,11 @@ object FeatureLoader : YukiBaseHooker() {
         }
 
         val isSupported = supportedVersions.any { versionName.startsWith(it.replace(".xx", "")) }
-        val strictLockEnabled = if (pref.contains(PREF_STRICT_VERSION_LOCK)) {
-            pref.getBoolean(PREF_STRICT_VERSION_LOCK, true)
-        } else {
-            !pref.getBoolean("bypass_version_check", false)
-        }
 
-        // Master Version Gate: if WhatsApp version is unsupported and strict lock is active,
-        // ZERO mod hooks, ZERO spoofer, ZERO DexKit, and ZERO features are loaded.
-        if (!isSupported && strictLockEnabled) {
-            YukiLog.log("WA-NI-ULTRA bloqueado: versão do WhatsApp não suportada ($versionName)")
+        // Permanent background version gate: ZERO mod hooks, ZERO spoofer, ZERO DexKit, and ZERO features
+        // run if the installed WhatsApp version is not in the supported versions list.
+        if (!isSupported) {
+            YukiLog.log("WA-NI-ULTRA inativo: versão do WhatsApp não suportada ($versionName)")
             ModuleReceivers.register(application)
             ModuleReceivers.sendEnabledBroadcast(application, blockedByVersion = true)
             android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -183,17 +178,9 @@ object FeatureLoader : YukiBaseHooker() {
         versionName: String
     ) {
         val isSupported = supportedVersions.any { versionName.startsWith(it.replace(".xx", "")) }
-        if (isSupported) return
-
-        val strictLockEnabled = if (pref.contains(PREF_STRICT_VERSION_LOCK)) {
-            pref.getBoolean(PREF_STRICT_VERSION_LOCK, true)
-        } else {
-            !pref.getBoolean("bypass_version_check", false)
-        }
-        if (strictLockEnabled) {
+        if (!isSupported) {
             throw Exception("Unsupported version: $versionName")
         }
-        disableExpirationVersion(application.classLoader)
     }
 
     @JvmStatic

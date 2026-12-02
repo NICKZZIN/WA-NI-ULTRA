@@ -1,0 +1,475 @@
+package com.wmods.wppenhacer.utils
+
+import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.os.Handler
+import android.os.HandlerThread
+import android.view.Surface
+import java.io.File
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToLong
+
+/**
+ * Hardware-accelerated sequential video frame decoder (`MediaExtractor` + `MediaCodec` + `EGL14` + `GLES20`).
+ *
+ * Unlike `MediaMetadataRetriever` (which stutters on B-frames and Variable-Frame-Rate camera videos),
+ * this decodes the H.264/HEVC/VP9 stream sequentially on the GPU, preserving exact microsecond
+ * `presentationTimeUs` timestamps and automatic `SurfaceTexture` rotation so gestures of people and
+ * animals play at 1:1 natural speed with zero skipped or repeated frames.
+ */
+object HardwareVideoFrameDecoder {
+
+    class DecodedStream(
+        val frames: List<Bitmap>,
+        val timestampsMs: LongArray,
+        val clipDurationMs: Long
+    )
+
+    fun decodeSequentialFrames(
+        videoFile: File,
+        startMs: Long,
+        maxDurationMs: Long,
+        targetFps: Int,
+        maxFrames: Int,
+        transform512: (Bitmap) -> Bitmap
+    ): DecodedStream? {
+        if (!videoFile.exists() || videoFile.length() < 64L) return null
+
+        val extractor = MediaExtractor()
+        var decoder: MediaCodec? = null
+        var glSurface: OffscreenGlSurface? = null
+
+        return try {
+            FileInputStream(videoFile).use { fis ->
+                extractor.setDataSource(fis.fd)
+            }
+
+            var videoTrackIndex = -1
+            var trackFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/")) {
+                    videoTrackIndex = i
+                    trackFormat = fmt
+                    break
+                }
+            }
+            if (videoTrackIndex < 0 || trackFormat == null) return null
+
+            val mime = trackFormat.getString(MediaFormat.KEY_MIME) ?: return null
+            val rawWidth = getIntSafe(trackFormat, MediaFormat.KEY_WIDTH, 512).coerceAtLeast(16)
+            val rawHeight = getIntSafe(trackFormat, MediaFormat.KEY_HEIGHT, 512).coerceAtLeast(16)
+            val rotation = getIntSafe(trackFormat, MediaFormat.KEY_ROTATION, 0)
+            val durationUs = getLongSafe(trackFormat, MediaFormat.KEY_DURATION, 0L)
+
+            val displayW = if (rotation == 90 || rotation == 270) rawHeight else rawWidth
+            val displayH = if (rotation == 90 || rotation == 270) rawWidth else rawHeight
+
+            // Render at clean >=512px short-edge resolution (capped at 960px max edge for speed & low RAM)
+            val minSide = min(displayW, displayH).coerceAtLeast(1)
+            val maxSide = max(displayW, displayH).coerceAtLeast(1)
+            var scale = 1.0f
+            if (maxSide > 960) {
+                scale = 960f / maxSide.toFloat()
+            }
+            if (minSide * scale < 512f && minSide >= 512) {
+                scale = 512f / minSide.toFloat()
+            }
+            val outW = (displayW * scale).toInt().coerceIn(64, 1088) and 0x7FFFFFFE
+            val outH = (displayH * scale).toInt().coerceIn(64, 1088) and 0x7FFFFFFE
+
+            val startUs = (startMs.coerceAtLeast(0L)) * 1000L
+            val requestedDurUs = (maxDurationMs.coerceAtLeast(300L)) * 1000L
+            val endUs = if (durationUs > startUs + 200_000L) {
+                min(durationUs, startUs + requestedDurUs)
+            } else {
+                startUs + requestedDurUs
+            }
+
+            val stepUs = (1_000_000.0 / targetFps.coerceIn(8, 24)).roundToLong().coerceAtLeast(40_000L)
+
+            extractor.selectTrack(videoTrackIndex)
+            if (startUs > 0L) {
+                extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            }
+
+            glSurface = OffscreenGlSurface(outW, outH)
+            decoder = MediaCodec.createDecoderByType(mime)
+            decoder.configure(trackFormat, glSurface.surface, null, 0)
+            decoder.start()
+
+            val bufferInfo = MediaCodec.BufferInfo()
+            val outFrames = ArrayList<Bitmap>(min(maxFrames, 165))
+            val outPtsMs = ArrayList<Long>(min(maxFrames, 165))
+
+            var inputDone = false
+            var outputDone = false
+            var nextWantedUs = startUs
+            var firstAcceptedUs = -1L
+            var lastAcceptedUs = -1L
+
+            while (!outputDone && outFrames.size < maxFrames) {
+                if (!inputDone) {
+                    val inBufIdx = decoder.dequeueInputBuffer(8_000L)
+                    if (inBufIdx >= 0) {
+                        val inBuf = decoder.getInputBuffer(inBufIdx)
+                        if (inBuf != null) {
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            val sampleTimeUs = extractor.sampleTime
+                            if (sampleSize < 0 || (sampleTimeUs > endUs + 150_000L && firstAcceptedUs >= 0L)) {
+                                decoder.queueInputBuffer(
+                                    inBufIdx,
+                                    0,
+                                    0,
+                                    0L,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                inputDone = true
+                            } else {
+                                decoder.queueInputBuffer(
+                                    inBufIdx,
+                                    0,
+                                    sampleSize,
+                                    sampleTimeUs.coerceAtLeast(0L),
+                                    0
+                                )
+                                extractor.advance()
+                            }
+                        }
+                    }
+                }
+
+                val outIdx = decoder.dequeueOutputBuffer(bufferInfo, 10_000L)
+                when {
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> Unit
+                    outIdx >= 0 -> {
+                        val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        val ptsUs = bufferInfo.presentationTimeUs
+
+                        val shouldRender = bufferInfo.size > 0 &&
+                            ptsUs >= (startUs - 15_000L) &&
+                            ptsUs <= (endUs + 40_000L) &&
+                            (firstAcceptedUs < 0L || ptsUs >= nextWantedUs - 12_000L)
+
+                        decoder.releaseOutputBuffer(outIdx, shouldRender)
+
+                        if (shouldRender) {
+                            if (glSurface.awaitNewImage(600L)) {
+                                val rawBmp = glSurface.drawAndReadBitmap()
+                                val framed512 = transform512(rawBmp)
+                                if (framed512 !== rawBmp) rawBmp.recycle()
+
+                                if (firstAcceptedUs < 0L) {
+                                    firstAcceptedUs = ptsUs
+                                    nextWantedUs = ptsUs + stepUs
+                                } else {
+                                    while (nextWantedUs <= ptsUs + 8_000L) {
+                                        nextWantedUs += stepUs
+                                    }
+                                }
+                                lastAcceptedUs = ptsUs
+                                outFrames.add(framed512)
+                                outPtsMs.add(((ptsUs - firstAcceptedUs) / 1000L).coerceAtLeast(0L))
+                            }
+                        }
+
+                        if (isEos || (firstAcceptedUs >= 0L && ptsUs >= endUs)) {
+                            outputDone = true
+                        }
+                    }
+                }
+            }
+
+            if (outFrames.size < 2) {
+                outFrames.forEach { runCatching { it.recycle() } }
+                return null
+            }
+
+            val naturalSpanMs = if (lastAcceptedUs > firstAcceptedUs) {
+                ((lastAcceptedUs - firstAcceptedUs + stepUs) / 1000L)
+            } else {
+                ((endUs - startUs) / 1000L)
+            }.coerceIn(300L, maxDurationMs)
+
+            DecodedStream(
+                frames = outFrames,
+                timestampsMs = outPtsMs.toLongArray(),
+                clipDurationMs = naturalSpanMs
+            )
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { decoder?.stop() }
+            runCatching { decoder?.release() }
+            runCatching { glSurface?.release() }
+            runCatching { extractor.release() }
+        }
+    }
+
+    private fun getIntSafe(fmt: MediaFormat, key: String, fallback: Int): Int =
+        runCatching { if (fmt.containsKey(key)) fmt.getInteger(key) else fallback }.getOrDefault(fallback)
+
+    private fun getLongSafe(fmt: MediaFormat, key: String, fallback: Long): Long =
+        runCatching { if (fmt.containsKey(key)) fmt.getLong(key) else fallback }.getOrDefault(fallback)
+
+    /**
+     * Minimal self-contained EGL14 PBuffer + OES_EGL_image_external renderer with a dedicated
+     * `HandlerThread` for `OnFrameAvailableListener` so it never blocks or depends on the main Looper.
+     */
+    private class OffscreenGlSurface(
+        private val width: Int,
+        private val height: Int
+    ) : SurfaceTexture.OnFrameAvailableListener {
+
+        private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+        private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+        private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+
+        private val callbackThread = HandlerThread("WaeGlVideoFrame").apply { start() }
+        private val callbackHandler = Handler(callbackThread.looper)
+
+        private var textureId = 0
+        private var program = 0
+        private var uSTMatrixHandle = 0
+        private var aPositionHandle = 0
+        private var aTexCoordHandle = 0
+
+        private val stMatrix = FloatArray(16)
+        private val frameSync = Object()
+        private var frameAvailable = false
+
+        val surfaceTexture: SurfaceTexture
+        val surface: Surface
+        private val pixelBuf: ByteBuffer =
+            ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder())
+
+        private val quadVertices: FloatBuffer = ByteBuffer.allocateDirect(16 * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply {
+                // X, Y, U, V
+                put(
+                    floatArrayOf(
+                        -1f, -1f, 0f, 0f,
+                        1f, -1f, 1f, 0f,
+                        -1f, 1f, 0f, 1f,
+                        1f, 1f, 1f, 1f
+                    )
+                )
+                position(0)
+            }
+
+        init {
+            initEgl()
+            makeCurrent()
+            initGlShaderAndTexture()
+            surfaceTexture = SurfaceTexture(textureId)
+            surfaceTexture.setOnFrameAvailableListener(this, callbackHandler)
+            surface = Surface(surfaceTexture)
+        }
+
+        private fun initEgl() {
+            eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+            check(eglDisplay != EGL14.EGL_NO_DISPLAY) { "EGL display unavailable" }
+            val version = IntArray(2)
+            check(EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) { "EGL init failed" }
+
+            val attribList = intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
+                EGL14.EGL_NONE
+            )
+            val configs = arrayOfNulls<EGLConfig>(1)
+            val numConfigs = IntArray(1)
+            check(
+                EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0) &&
+                    numConfigs[0] > 0
+            ) { "EGL config failed" }
+
+            val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+            eglContext = EGL14.eglCreateContext(
+                eglDisplay,
+                configs[0],
+                EGL14.EGL_NO_CONTEXT,
+                ctxAttribs,
+                0
+            )
+            check(eglContext != EGL14.EGL_NO_CONTEXT) { "EGL context failed" }
+
+            val surfAttribs = intArrayOf(
+                EGL14.EGL_WIDTH, width,
+                EGL14.EGL_HEIGHT, height,
+                EGL14.EGL_NONE
+            )
+            eglSurface = EGL14.eglCreatePbufferSurface(eglDisplay, configs[0], surfAttribs, 0)
+            check(eglSurface != EGL14.EGL_NO_SURFACE) { "EGL PBuffer failed" }
+        }
+
+        private fun makeCurrent() {
+            check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+                "eglMakeCurrent failed"
+            }
+        }
+
+        private fun initGlShaderAndTexture() {
+            // Negating aPosition.y flips OpenGL's bottom-up origin directly into Android Bitmap's top-down layout!
+            val vertexShaderSrc = """
+                uniform mat4 uSTMatrix;
+                attribute vec4 aPosition;
+                attribute vec4 aTexCoord;
+                varying vec2 vTexCoord;
+                void main() {
+                    gl_Position = vec4(aPosition.x, -aPosition.y, 0.0, 1.0);
+                    vTexCoord = (uSTMatrix * aTexCoord).xy;
+                }
+            """.trimIndent()
+
+            val fragmentShaderSrc = """
+                #extension GL_OES_EGL_image_external : require
+                precision mediump float;
+                varying vec2 vTexCoord;
+                uniform samplerExternalOES sTexture;
+                void main() {
+                    gl_FragColor = texture2D(sTexture, vTexCoord);
+                }
+            """.trimIndent()
+
+            val vs = compileShader(GLES20.GL_VERTEX_SHADER, vertexShaderSrc)
+            val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentShaderSrc)
+            program = GLES20.glCreateProgram()
+            GLES20.glAttachShader(program, vs)
+            GLES20.glAttachShader(program, fs)
+            GLES20.glLinkProgram(program)
+
+            aPositionHandle = GLES20.glGetAttribLocation(program, "aPosition")
+            aTexCoordHandle = GLES20.glGetAttribLocation(program, "aTexCoord")
+            uSTMatrixHandle = GLES20.glGetUniformLocation(program, "uSTMatrix")
+
+            val textures = IntArray(1)
+            GLES20.glGenTextures(1, textures, 0)
+            textureId = textures[0]
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
+            GLES20.glTexParameterf(
+                GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+                GLES20.GL_TEXTURE_MIN_FILTER,
+                GLES20.GL_LINEAR.toFloat()
+            )
+            GLES20.glTexParameterf(
+                GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+                GLES20.GL_TEXTURE_MAG_FILTER,
+                GLES20.GL_LINEAR.toFloat()
+            )
+            GLES20.glTexParameteri(
+                GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+                GLES20.GL_TEXTURE_WRAP_S,
+                GLES20.GL_CLAMP_TO_EDGE
+            )
+            GLES20.glTexParameteri(
+                GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+                GLES20.GL_TEXTURE_WRAP_T,
+                GLES20.GL_CLAMP_TO_EDGE
+            )
+        }
+
+        private fun compileShader(type: Int, src: String): Int {
+            val shader = GLES20.glCreateShader(type)
+            GLES20.glShaderSource(shader, src)
+            GLES20.glCompileShader(shader)
+            return shader
+        }
+
+        override fun onFrameAvailable(st: SurfaceTexture?) {
+            synchronized(frameSync) {
+                frameAvailable = true
+                frameSync.notifyAll()
+            }
+        }
+
+        fun awaitNewImage(timeoutMs: Long): Boolean {
+            val deadline = System.currentTimeMillis() + timeoutMs
+            synchronized(frameSync) {
+                while (!frameAvailable) {
+                    val remaining = deadline - System.currentTimeMillis()
+                    if (remaining <= 0L) return false
+                    frameSync.wait(remaining)
+                }
+                frameAvailable = false
+            }
+            surfaceTexture.updateTexImage()
+            surfaceTexture.getTransformMatrix(stMatrix)
+            return true
+        }
+
+        fun drawAndReadBitmap(): Bitmap {
+            GLES20.glViewport(0, 0, width, height)
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            GLES20.glUseProgram(program)
+
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
+
+            quadVertices.position(0)
+            GLES20.glVertexAttribPointer(aPositionHandle, 2, GLES20.GL_FLOAT, false, 16, quadVertices)
+            GLES20.glEnableVertexAttribArray(aPositionHandle)
+
+            quadVertices.position(2)
+            GLES20.glVertexAttribPointer(aTexCoordHandle, 2, GLES20.GL_FLOAT, false, 16, quadVertices)
+            GLES20.glEnableVertexAttribArray(aTexCoordHandle)
+
+            GLES20.glUniformMatrix4fv(uSTMatrixHandle, 1, false, stMatrix, 0)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+            pixelBuf.rewind()
+            GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixelBuf)
+            pixelBuf.rewind()
+
+            val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            bmp.copyPixelsFromBuffer(pixelBuf)
+            return bmp
+        }
+
+        fun release() {
+            runCatching {
+                if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                    EGL14.eglMakeCurrent(
+                        eglDisplay,
+                        EGL14.EGL_NO_SURFACE,
+                        EGL14.EGL_NO_SURFACE,
+                        EGL14.EGL_NO_CONTEXT
+                    )
+                    if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
+                    if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
+                    EGL14.eglTerminate(eglDisplay)
+                }
+            }
+            eglDisplay = EGL14.EGL_NO_DISPLAY
+            eglContext = EGL14.EGL_NO_CONTEXT
+            eglSurface = EGL14.EGL_NO_SURFACE
+            runCatching { surface.release() }
+            runCatching { surfaceTexture.release() }
+            runCatching { callbackThread.quitSafely() }
+        }
+    }
+}

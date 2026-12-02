@@ -662,6 +662,7 @@ object Unobfuscator {
     @JvmStatic
     fun loadTimeToSecondsMethod(classLoader: ClassLoader): Method {
         return UnobfuscatorCache.getInstance().getMethod(classLoader) {
+            // 1. Legacy 2.26.40..46 string-table IDs
             bridge.findMethod {
                 matcher {
                     usingNumbers(223, 224)
@@ -670,7 +671,33 @@ object Unobfuscator {
                     paramCount = 2
                     paramTypes(null, "java.util.Calendar")
                 }
-            }.single().getMethodInstance(classLoader)
+            }.firstOrNull()?.let { return@getMethod it.getMethodInstance(classLoader) }
+
+            // 2. 2.26.47+ resilient match using JDK Calendar.HOUR_OF_DAY (11) & Calendar.MINUTE (12)
+            bridge.findMethod {
+                matcher {
+                    usingNumbers(11, 12)
+                    modifiers = Modifier.STATIC
+                    returnType = "java.lang.String"
+                    paramCount = 2
+                    paramTypes(null, "java.util.Calendar")
+                }
+            }.firstOrNull()?.let { return@getMethod it.getMethodInstance(classLoader) }
+
+            // 3. Broad signature + Calendar.get invocation match
+            val candidates = bridge.findMethod {
+                matcher {
+                    modifiers = Modifier.STATIC
+                    returnType = "java.lang.String"
+                    paramCount = 2
+                    paramTypes(null, "java.util.Calendar")
+                }
+            }
+            val matched = candidates.firstOrNull { md ->
+                md.invokes.any { inv -> inv.className == "java.util.Calendar" }
+            } ?: candidates.singleOrNull()
+                ?: throw NoSuchMethodException("loadTimeToSecondsMethod not found")
+            matched.getMethodInstance(classLoader)
         }
     }
 
@@ -4045,6 +4072,18 @@ object Unobfuscator {
     fun loadProtobufToByteArrayMethod(classLoader: ClassLoader): Method? {
         return runCatching {
             UnobfuscatorCache.getInstance().getMethod(classLoader) {
+                // 1. Direct method search for AbstractMessageLite.toByteArray() ("byte array" + "threw an IOException")
+                bridge.findMethod {
+                    matcher {
+                        usingStrings("byte array")
+                        paramCount = 0
+                        returnType = "byte[]"
+                    }
+                }.firstOrNull { md ->
+                    !Modifier.isStatic(md.modifiers)
+                }?.let { return@getMethod it.getMethodInstance(classLoader) }
+
+                // 2. Fallback via AbstractMessageLite class string
                 val abstractLite = findFirstClassUsingStrings(
                     classLoader,
                     StringMatchType.Contains,

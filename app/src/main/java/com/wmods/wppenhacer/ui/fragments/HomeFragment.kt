@@ -111,22 +111,6 @@ class HomeFragment : BaseFragment() {
             showDiagnosticsDialog()
         }
 
-        val prefs = PreferenceManager.getDefaultSharedPreferences(requireContext())
-        val strictLock = if (prefs.contains(FeatureLoader.PREF_STRICT_VERSION_LOCK)) {
-            prefs.getBoolean(FeatureLoader.PREF_STRICT_VERSION_LOCK, true)
-        } else {
-            !prefs.getBoolean("bypass_version_check", false)
-        }
-        binding.switchStrictVersionLock.isChecked = strictLock
-        binding.switchStrictVersionLock.setOnCheckedChangeListener { _, isChecked ->
-            prefs.edit {
-                putBoolean(FeatureLoader.PREF_STRICT_VERSION_LOCK, isChecked)
-                putBoolean("bypass_version_check", !isChecked)
-            }
-            requireContext().sendBroadcast(Intent("${BuildConfig.APPLICATION_ID}.PREFS_CHANGED"))
-            updatePackageStatuses(requireContext())
-        }
-
         checkForUpdates()
         startCardAnimations()
 
@@ -172,15 +156,6 @@ class HomeFragment : BaseFragment() {
     override fun onResume() {
         super.onResume()
         setDisplayHomeAsUpEnabled(false)
-        val prefs = PreferenceManager.getDefaultSharedPreferences(requireContext())
-        val strictLock = if (prefs.contains(FeatureLoader.PREF_STRICT_VERSION_LOCK)) {
-            prefs.getBoolean(FeatureLoader.PREF_STRICT_VERSION_LOCK, true)
-        } else {
-            !prefs.getBoolean("bypass_version_check", false)
-        }
-        if (binding.switchStrictVersionLock.isChecked != strictLock) {
-            binding.switchStrictVersionLock.isChecked = strictLock
-        }
         updatePackageStatuses(requireContext())
     }
 
