@@ -3,25 +3,25 @@
 Módulo Xposed completo para **WhatsApp** e **WhatsApp Business** (via LSPosed / Vector / YukiHookAPI 1.5), **100% gratuito**, **100% traduzido em Português** e com **Bot de Figurinhas e Áudio integrado** — sem chaves de API externas, sem pareamento e sem planos pagos.
 
 - **Telegram:** [@NickC137](https://t.me/NickC137)
-- **Versão atual:** `1.8.0`
+- **Versão atual:** `1.8.1`
 
 ---
 
-## Principais Novidades (v1.8.0)
+## Principais Novidades (v1.8.1)
 
-### 1. Bot de Figurinhas + Motor Embutido de Figurinhas com Som Reais (`/figsom`) e Suporte a Álbuns
-- **Figurinhas com Som 100% Oficiais do WhatsApp (Subprocesso Node.js + Baileys Embutido):** roda um motor isolado (`:soundbot`) com `@whiskeysockets/baileys` + empacotamento `134 › 1 › 26 › 26` + `streamingSidecar` e sincronia exata de duração áudio/animação. Envia **Figurinhas com Som reais** (imagem/vídeo animado + som embutidos numa única figurinha oficial do WhatsApp, que toca em qualquer aparelho, favorita com som e encaminha com som — inclusive no seu próprio chat `wa.me`!).
+### 1. Bot de Figurinhas + Motor 100% Nativo Xposed de Figurinhas com Som Reais (`/figsom`) e Suporte a Álbuns
+- **Figurinhas com Som 100% Oficiais do WhatsApp SEM Pareamento (Motor Nativo Xposed):** usa diretamente a sessão autenticada e o uploader MMS do próprio WhatsApp + empacotamento protobuf `134 › 1 › 26 › 26` + `streamingSidecar` HKDFv3 + player local `🔊` instantâneo. **Zero código de 8 dígitos**, nunca desconecta ao reiniciar o celular ou atualizar o app, gasta **0% de bateria extra** e deixa o APK **~50 MB mais leve**!
 - **Suporte Completo a Álbuns do WhatsApp + 2 Botões na Barra de Reações:**
-  - Os comandos **`/fig`** e **`/figsom`** agora reconhecem **Álbuns de Mídia** (4+ fotos/vídeos agrupados): basta responder ao álbum no chat, enviar o álbum com o comando na legenda ou mandar o comando logo em seguida!
-  - Ao segurar o dedo em qualquer mídia única **ou dentro de um álbum aberto**, aparecem **2 botões separados** logo abaixo dos emojis de reação: **`Figurinha`** (para fotos, GIFs e vídeos sem som) e **`Fig. c/ Som`** (para vídeos com áudio embutido 🔊).
-- **Alta Qualidade 512×512 Adaptativa (`q=90` / `18 FPS` / Delta `ANMF`) + Áudio Opus 64 kbps VBR:** recorte automático centralizado em `512×512` sem perda desnecessária de nitidez em vídeos leves/curtos (respeitando o teto oficial de `500 KB` do `.webp` animado e o limite independente de `256 KB` para o áudio `.opus` em alta fidelidade).
-- **Conexão única por Código de 8 Dígitos direto no celular + Chave Liga/Desliga de Bateria:** gere o código de 8 dígitos direto no Painel do Bot do WA-NI-ULTRA uma única vez (sessão blindada contra reinicializações). Quando não quiser gastar bateria extra, basta desligar a chave **"Ativar Figurinhas com Som"** para encerrar totalmente o subprocesso (`0%` de bateria extra e `0 MB` de RAM), mantendo o `/fig` e `/limites` ativos via Xposed!
-- **Comandos no WhatsApp com prefixo `/` (funcionam na legenda da foto/vídeo, respondendo/marcando a mídia ou mandando logo em seguida):**
-  - **`/fig`** — transforma foto, GIF ou vídeo (padrão 6s, até 10s) em figurinha 512×512 com metadados EXIF personalizados (Pacote e Autor), envia na conversa e salva automaticamente nos **Favoritos**.
+  - Os comandos **`/fig`** e **`/figsom`** reconhecem **Álbuns de Mídia** (4+ fotos/vídeos agrupados): basta responder ao álbum no chat ou enviar o álbum com o comando na legenda (com reações progressivas `⏳` › `2️⃣`..`🔟` › `✅`/`🔊`).
+  - Ao segurar o dedo em qualquer mídia única **ou em álbuns**, aparecem **2 botões compactos** logo abaixo dos emojis de reação: **`Figurinha`** (para fotos, GIFs e vídeos sem som) e **`Fig. c/ Som`** (para vídeos com áudio embutido 🔊).
+- **Fluidez de Vídeo por GPU (`MediaCodec` + `EGL14` / `GLES20`) + Qualidade 512×512 (`15–18 FPS` / `q=90`):** decodificação sequencial via hardware preservando os timestamps exatos (`presentationTimeUs`) para movimentos suaves de pessoas e animais, somada ao áudio Ogg/Opus 48 kHz 64 kbps VBR (teto próprio de `256 KB` independente dos `500 KB` do `.webp`).
+- **Chave Liga/Desliga Simples no Painel:** ative ou desative apenas as figurinhas com som (`/figsom` e `Fig. c/ Som`) com 1 toque quando desejar, mantendo `/fig` ativo normalmente.
+- **Comandos no WhatsApp com prefixo `/` (funcionam na legenda da foto/vídeo/álbum ou respondendo/marcando a mídia):**
+  - **`/fig`** — transforma foto, GIF ou vídeo (padrão 6s, até 10s) em figurinha 512×512 com metadados EXIF personalizados (Pacote e Autor) e envia direto na conversa.
     - Aceita modos (`cortar` padrão, `inteiro`/`ajustar` com bordas transparentes, `esticar`, `redondo`), trecho de vídeo (`/fig 2-7` ou `/fig 5s`), cor e legenda estilo meme (`/fig redondo amarelo bom dia`).
-  - **`/figsom`** — cria figurinha **com áudio** 🔊 (enviando/respondendo a um vídeo com `/figsom` para usar o som do vídeo, ou enviando foto/vídeo com `/figsom` respondendo a um áudio).
-    - Aceita trecho (`/figsom 3-8`), `/figsom parada` (quadro do vídeo vira figurinha parada com até 10s de som) e `/figsom longo` (até 10s animada / 20s parada), injeta `sound-sha256` e `🔊` no EXIF e envia a nota de voz Ogg/Opus 48 kHz sincronizada.
-  - **`/limites`** — informa no chat todos os limites de foto (100 KB), vídeo/GIF (6s padrão, máx 10s, 500 KB, entrada até 16 MB) e áudio (5s animada / 10s parada, Ogg/Opus 48 kHz até 256 KB).
+  - **`/figsom`** — cria figurinha **com áudio** 🔊 (enviando/respondendo a um vídeo/álbum com `/figsom`, ou respondendo a um áudio).
+    - Aceita trecho (`/figsom 3-8`), `/figsom parada` (quadro do vídeo vira figurinha parada com até 10s de som) e `/figsom longo` (até 15s animada / 20s parada).
+  - **`/limites`** — informa no chat todos os limites de foto (100 KB), vídeo/GIF (até 10s, 500 KB, entrada até 64 MB) e áudio (Ogg/Opus 48 kHz até 256 KB).
 - **Outras pessoas podem usar no seu Chat Privado (ou Grupos):** no painel do bot você pode ativar/desativar com 1 toque para que amigos enviem `/fig`, `/figsom` e `/limites` na conversa privada com você e recebam a figurinha + áudio automaticamente em segundo plano!
 - **Atalho de 1 toque no WhatsApp (Opcional):** segure o dedo em qualquer foto ou vídeo na conversa e toque em **Figurinha** (pode ser ativado ou desativado no painel do Bot de Figurinhas caso prefira usar apenas comandos).
 - **Painel + Mini Terminal Rolável em Tempo Real:** card direto na tela inicial do app com controle de permissões (Só Eu / Chat Privado / Grupos), opção de ocultar o botão do menu do WhatsApp, atalho `wa.me/+55...`, Criador Rápido e Mini Terminal com rolagem independente e botão Copiar.
@@ -39,7 +39,7 @@ Módulo Xposed completo para **WhatsApp** e **WhatsApp Business** (via LSPosed /
 - **Busca Dinâmica na Lupa:** indexa automaticamente qualquer função presente nos XMLs (sem precisar cadastrar IDs manualmente) e ignora acentos.
 - **Listas Expansíveis em TODAS as abas (Dropdown na mesma página):** as abas **Geral** (*Geral, Tela Inicial, Conversa, Figurinhas, Status*), **Privacidade**, **Mídia** e **Personalização** agrupam suas opções em categorias recolhíveis que abrem na mesma tela ao tocar (pode ser desativado em *Personalização → Listas expansíveis nas abas*).
 - **Visual limpo:** removido o ícone redundante do app na barra interna, removidos os dados desnecessários de hardware na Home e removidas opções que exigiam chaves de API pagas/externas.
-- **Verificador de Atualizações corrigido:** verifica Releases do GitHub e, caso ainda não exista Release publicada, compara automaticamente pelo último commit da branch `master`.
+- **Verificador de Atualizações corrigido:** verifica Releases do GitHub por SemVer e, caso ainda não exista Release mais nova publicada, compara automaticamente pelo último commit da branch `main`.
 
 ---
 

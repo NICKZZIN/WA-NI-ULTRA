@@ -81,10 +81,6 @@ android {
 
         jniLibs {
             useLegacyPackaging = false
-            keepDebugSymbols += listOf(
-                "**/libnode_bot.so",
-                "**/libbot_*.so"
-            )
         }
     }
 
