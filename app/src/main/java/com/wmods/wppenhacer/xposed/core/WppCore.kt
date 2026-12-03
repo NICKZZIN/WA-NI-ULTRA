@@ -373,6 +373,11 @@ object WppCore {
         return mCurrentActivity
     }
 
+    @JvmStatic
+    fun getConversationDelegate(): Any? {
+        return mConversationDelegate
+    }
+
     val homeActivityClass: Class<*> by lazy {
         Unobfuscator.findFirstClassUsingName(
             Utils.appClassLoader,

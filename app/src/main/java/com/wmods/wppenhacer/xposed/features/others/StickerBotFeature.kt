@@ -143,10 +143,13 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
     private var stickerModelClass: Class<*>? = null
 
     @Volatile
-    private var stickerSenderMethod: Method? = null
+    private var stickerSenderMethods: List<Method> = emptyList()
 
-    @Volatile
-    private var stickerSenderInstance: Any? = null
+    private val stickerSenderInstances = ConcurrentHashMap<Class<*>, Any>()
+
+    private val mediaSenderRequiredNonNullIndices: MutableSet<Int> = ConcurrentHashMap.newKeySet()
+
+    private val stickerSenderRequiredNonNullIndices = ConcurrentHashMap<Method, MutableSet<Int>>()
 
     @Volatile
     private var stickerFieldMap: Map<String, Field> = emptyMap()
@@ -283,17 +286,26 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             if (sClass != null) {
                 stickerFieldMap = runCatching { Unobfuscator.getAllMapFields(sClass) }.getOrNull().orEmpty()
             }
-            val sMethod = Unobfuscator.loadStickerSenderMethod(classLoader)
-            if (sMethod != null) {
-                sMethod.isAccessible = true
-                stickerSenderMethod = sMethod
-                if (!Modifier.isStatic(sMethod.modifiers)) {
-                    sMethod.declaringClass.resolve().constructor {}.hookAll {
-                        after {
-                            if (instance != null) stickerSenderInstance = instance
+            val sMethods = Unobfuscator.loadStickerSenderMethods(classLoader).toList()
+            if (sMethods.isNotEmpty()) {
+                val hookedClasses = HashSet<Class<*>>()
+                for (sm in sMethods) {
+                    sm.isAccessible = true
+                    if (!Modifier.isStatic(sm.modifiers) && hookedClasses.add(sm.declaringClass)) {
+                        val declClass = sm.declaringClass
+                        runCatching {
+                            declClass.resolve().constructor {}.hookAll {
+                                after {
+                                    val inst = instance
+                                    if (inst != null) {
+                                        stickerSenderInstances[declClass] = inst
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+                stickerSenderMethods = sMethods
             }
         }.onFailure { logDebug("resolveInternalSenders: stickerSender", it) }
     }
@@ -1762,12 +1774,27 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         val callArgs = arrayOfNulls<Any>(paramTypes.size)
         val currentAct = WppCore.getCurrentConversation() ?: WppCore.getCurrentActivity()
         val app = Utils.application
+        val createdStructs = ArrayList<Any>(4)
         var intOrder = 0
+        var listOrder = 0
 
         for (i in paramTypes.indices) {
             val pType = paramTypes[i]
+            val mustBeNonNull = i in mediaSenderRequiredNonNullIndices
             callArgs[i] = when {
-                List::class.java.isAssignableFrom(pType) ->
+                List::class.java.isAssignableFrom(pType) -> {
+                    val v = if (listOrder == 0) {
+                        ArrayList(Collections.singletonList(targetJid))
+                    } else if (mustBeNonNull) {
+                        ArrayList<Any>()
+                    } else {
+                        null
+                    }
+                    listOrder++
+                    v
+                }
+
+                Collection::class.java.isAssignableFrom(pType) ->
                     ArrayList(Collections.singletonList(targetJid))
 
                 FMessageWpp.UserJid.TYPE_JID.isAssignableFrom(pType) ->
@@ -1779,7 +1806,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 pType == File::class.java ->
                     mediaFile
 
-                pType == Int::class.javaPrimitiveType || pType == Int::class.javaObjectType -> {
+                pType == Int::class.javaPrimitiveType -> {
                     val v = when (intOrder) {
                         0 -> mediaType
                         1 -> sourceType
@@ -1789,14 +1816,36 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                     v
                 }
 
-                pType == Boolean::class.javaPrimitiveType || pType == Boolean::class.javaObjectType ->
+                pType == Int::class.javaObjectType -> {
+                    if (paramTypes.count { it == Int::class.javaPrimitiveType } < 2) {
+                        val v = when (intOrder) {
+                            0 -> mediaType
+                            1 -> sourceType
+                            else -> if (mustBeNonNull) 0 else null
+                        }
+                        intOrder++
+                        v
+                    } else if (mustBeNonNull) {
+                        0
+                    } else {
+                        null
+                    }
+                }
+
+                pType == Boolean::class.javaPrimitiveType ->
                     false
 
-                pType == Long::class.javaPrimitiveType || pType == Long::class.javaObjectType ->
+                pType == Boolean::class.javaObjectType ->
+                    if (mustBeNonNull) false else null
+
+                pType == Long::class.javaPrimitiveType ->
                     0L
 
+                pType == Long::class.javaObjectType ->
+                    if (mustBeNonNull) 0L else null
+
                 pType == String::class.java ->
-                    null
+                    if (mustBeNonNull) "" else null
 
                 currentAct != null && pType.isInstance(currentAct) ->
                     currentAct
@@ -1808,13 +1857,19 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                     !pType.name.startsWith("java.") && !pType.name.startsWith("android.") &&
                     isMediaDataParameter(pType) -> {
                     val actualClass = concreteMediaDataClass?.takeIf { pType.isAssignableFrom(it) } ?: pType
-                    createMediaDataObject(actualClass, mediaFile, mediaType)
+                    createMediaDataObject(actualClass, mediaFile, mediaType)?.also { createdStructs.add(it) }
                 }
 
                 pType.isInterface -> {
-                    Proxy.newProxyInstance(classLoader, arrayOf(pType)) { _, m, _ ->
-                        ReflectionUtils.getDefaultValue(m.returnType)
-                    }
+                    createSafeInterfaceProxy(pType)
+                }
+
+                android.app.Activity::class.java.isAssignableFrom(pType) -> {
+                    resolveInstanceForClass(pType, currentAct)
+                }
+
+                mustBeNonNull || isOptionsValueStruct(pType) -> {
+                    instantiateObjectSmart(pType)?.also { createdStructs.add(it) }
                 }
 
                 else -> ReflectionUtils.getDefaultValue(pType)
@@ -1828,25 +1883,48 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             try {
                 if (isVoiceNote) sendingBotVoiceNote.set(true)
                 if (isStickerDispatch) sendingBotSticker.set(true)
-                val res = method.invoke(receiver, *callArgs)
-                if (isVoiceNote && res != null) {
-                    applyVoiceNoteOrigin(res)
+
+                var lastFailure: Throwable? = null
+                for (attempt in 1..8) {
+                    try {
+                        val res = method.invoke(receiver, *callArgs)
+                        if (isVoiceNote && res != null) {
+                            applyVoiceNoteOrigin(res)
+                        }
+                        success = true
+                        lastFailure = null
+                        break
+                    } catch (invErr: Throwable) {
+                        val cause = invErr.cause ?: invErr
+                        lastFailure = cause
+                        if (cause is NullPointerException && healNullArgAndRetry(
+                                npe = cause,
+                                paramTypes = paramTypes,
+                                callArgs = callArgs,
+                                createdStructs = createdStructs,
+                                requiredIndices = mediaSenderRequiredNonNullIndices
+                            )
+                        ) {
+                            continue
+                        }
+                        break
+                    }
                 }
-                success = true
-            } catch (t: Throwable) {
-                val cause = t.cause ?: t
-                logDebug("invokeMediaTypeSender failed (${method.name})", cause)
-                StickerBotConsole.emitFromXposed(
-                    app,
-                    "Aviso sender (${if (isVoiceNote) "áudio" else "sticker"}): ${cause.javaClass.simpleName}: ${cause.message}"
-                )
+
+                if (!success && lastFailure != null) {
+                    logDebug("invokeMediaTypeSender failed (${method.name})", lastFailure)
+                    StickerBotConsole.emitFromXposed(
+                        app,
+                        "Aviso sender (${if (isVoiceNote) "áudio" else "sticker"}): ${lastFailure.javaClass.simpleName}: ${lastFailure.message}"
+                    )
+                }
             } finally {
                 if (isVoiceNote) sendingBotVoiceNote.set(false)
                 if (isStickerDispatch) sendingBotSticker.set(false)
                 latch.countDown()
             }
         }
-        latch.await(5L, TimeUnit.SECONDS)
+        latch.await(6L, TimeUnit.SECONDS)
         return success
     }
 
@@ -1857,54 +1935,119 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         fileSize: Int,
         isAnimated: Boolean
     ): Boolean {
-        val sClass = stickerModelClass ?: return false
-        val sMethod = stickerSenderMethod ?: return false
-
-        return try {
-            val stickerObj = instantiateObject(sClass) ?: return false
-            populateStickerModel(stickerObj, stickerFile, plainHash, fileSize, isAnimated)
-
-            val receiver = if (Modifier.isStatic(sMethod.modifiers)) {
-                null
-            } else {
-                resolveInstanceForClass(sMethod.declaringClass, stickerSenderInstance)?.also {
-                    stickerSenderInstance = it
-                } ?: return false
+        val sClass = stickerModelClass ?: runCatching {
+            Unobfuscator.loadStickerModelClass(classLoader)?.also {
+                stickerModelClass = it
+                stickerFieldMap = runCatching { Unobfuscator.getAllMapFields(it) }.getOrNull().orEmpty()
             }
+        }.getOrNull() ?: return false
 
-            val paramTypes = sMethod.parameterTypes
-            val callArgs = arrayOfNulls<Any>(paramTypes.size)
-            for (i in paramTypes.indices) {
-                val pType = paramTypes[i]
-                callArgs[i] = when {
-                    pType == sClass || pType.isAssignableFrom(sClass) -> stickerObj
-                    List::class.java.isAssignableFrom(pType) ->
-                        ArrayList(Collections.singletonList(targetJid))
-                    FMessageWpp.UserJid.TYPE_JID.isAssignableFrom(pType) -> targetJid
-                    pType == Int::class.javaPrimitiveType || pType == Int::class.javaObjectType -> 0
-                    pType == Boolean::class.javaPrimitiveType || pType == Boolean::class.javaObjectType -> false
-                    else -> ReflectionUtils.getDefaultValue(pType)
-                }
-            }
-
-            val latch = CountDownLatch(1)
-            var sent = false
-            mainHandler.post {
-                try {
-                    sMethod.invoke(receiver, *callArgs)
-                    sent = true
-                } catch (t: Throwable) {
-                    logDebug("invokeNativeStickerSender failed", t.cause ?: t)
-                } finally {
-                    latch.countDown()
-                }
-            }
-            latch.await(4L, TimeUnit.SECONDS)
-            sent
-        } catch (t: Throwable) {
-            logDebug(t)
-            false
+        val methods = stickerSenderMethods.ifEmpty {
+            runCatching { Unobfuscator.loadStickerSenderMethods(classLoader).toList() }
+                .getOrDefault(emptyList())
+                .also { stickerSenderMethods = it }
         }
+        if (methods.isEmpty()) return false
+
+        val stickerObj = instantiateObjectSmart(sClass) ?: return false
+        populateStickerModel(stickerObj, stickerFile, plainHash, fileSize, isAnimated)
+        val currentAct = WppCore.getCurrentConversation() ?: WppCore.getCurrentActivity()
+        val app = Utils.application
+
+        for (sMethod in methods) {
+            try {
+                sMethod.isAccessible = true
+                val receiver = if (Modifier.isStatic(sMethod.modifiers)) {
+                    null
+                } else {
+                    resolveInstanceForClass(
+                        sMethod.declaringClass,
+                        stickerSenderInstances[sMethod.declaringClass]
+                    )?.also {
+                        stickerSenderInstances[sMethod.declaringClass] = it
+                    } ?: continue
+                }
+
+                val requiredSet = stickerSenderRequiredNonNullIndices.computeIfAbsent(sMethod) {
+                    ConcurrentHashMap.newKeySet()
+                }
+                val paramTypes = sMethod.parameterTypes
+                val callArgs = arrayOfNulls<Any>(paramTypes.size)
+                val createdStructs = ArrayList<Any>(4).apply { add(stickerObj) }
+                var listOrder = 0
+
+                for (i in paramTypes.indices) {
+                    val pType = paramTypes[i]
+                    val mustBeNonNull = i in requiredSet
+                    callArgs[i] = when {
+                        pType == sClass || pType.isAssignableFrom(sClass) -> stickerObj
+                        List::class.java.isAssignableFrom(pType) -> {
+                            val v = if (listOrder == 0) {
+                                ArrayList(Collections.singletonList(targetJid))
+                            } else if (mustBeNonNull) {
+                                ArrayList<Any>()
+                            } else {
+                                null
+                            }
+                            listOrder++
+                            v
+                        }
+                        Collection::class.java.isAssignableFrom(pType) ->
+                            ArrayList(Collections.singletonList(targetJid))
+                        FMessageWpp.UserJid.TYPE_JID.isAssignableFrom(pType) -> targetJid
+                        pType == Int::class.javaPrimitiveType -> 0
+                        pType == Int::class.javaObjectType -> if (mustBeNonNull) 0 else null
+                        pType == Long::class.javaPrimitiveType -> 0L
+                        pType == Long::class.javaObjectType -> if (mustBeNonNull) 0L else null
+                        pType == Boolean::class.javaPrimitiveType -> false
+                        pType == Boolean::class.javaObjectType -> if (mustBeNonNull) false else null
+                        pType == String::class.java -> if (mustBeNonNull) "" else null
+                        currentAct != null && pType.isInstance(currentAct) -> currentAct
+                        pType.isInstance(app) -> app
+                        pType.isEnum -> pType.enumConstants?.firstOrNull()
+                        pType.isInterface -> createSafeInterfaceProxy(pType)
+                        mustBeNonNull || isOptionsValueStruct(pType) ->
+                            instantiateObjectSmart(pType)?.also { createdStructs.add(it) }
+                        else -> ReflectionUtils.getDefaultValue(pType)
+                    }
+                }
+
+                val latch = CountDownLatch(1)
+                var sent = false
+                mainHandler.post {
+                    try {
+                        for (attempt in 1..6) {
+                            try {
+                                sMethod.invoke(receiver, *callArgs)
+                                sent = true
+                                break
+                            } catch (invErr: Throwable) {
+                                val cause = invErr.cause ?: invErr
+                                if (cause is NullPointerException && healNullArgAndRetry(
+                                        npe = cause,
+                                        paramTypes = paramTypes,
+                                        callArgs = callArgs,
+                                        createdStructs = createdStructs,
+                                        requiredIndices = requiredSet
+                                    )
+                                ) {
+                                    continue
+                                }
+                                logDebug("invokeNativeStickerSender (${sMethod.declaringClass.name}.${sMethod.name}) failed", cause)
+                                break
+                            }
+                        }
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                latch.await(4L, TimeUnit.SECONDS)
+                if (sent) return true
+            } catch (t: Throwable) {
+                logDebug(t)
+            }
+        }
+        return false
     }
 
     private fun populateStickerModel(
@@ -1921,9 +2064,9 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 val lower = name.lowercase(Locale.ROOT)
                 runCatching {
                     when {
-                        field.type == String::class.java && (lower.contains("path") || lower.contains("file") && !lower.contains("hash")) ->
+                        field.type == String::class.java && (lower.contains("path") || (lower.contains("file") && !lower.contains("hash") && !lower.contains("size"))) ->
                             field.set(stickerObj, stickerFile.absolutePath)
-                        field.type == String::class.java && lower.contains("hash") ->
+                        field.type == String::class.java && lower.contains("hash") && !lower.contains("enc") && !lower.contains("image") ->
                             field.set(stickerObj, plainHash)
                         field.type == String::class.java && lower.contains("mime") ->
                             field.set(stickerObj, "image/webp")
@@ -1931,16 +2074,21 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                             field.setInt(stickerObj, 512)
                         field.type == Int::class.javaPrimitiveType && lower.contains("size") ->
                             field.setInt(stickerObj, fileSize)
+                        field.type == Long::class.javaPrimitiveType && lower.contains("size") ->
+                            field.setLong(stickerObj, fileSize.toLong())
                         field.type == Boolean::class.javaPrimitiveType && lower.contains("anim") ->
                             field.setBoolean(stickerObj, isAnimated)
                     }
                 }
             }
         }
-        // Also ensure File field if any
         ReflectionUtils.getFieldByExtendType(clazz, File::class.java)?.apply {
             isAccessible = true
             runCatching { set(stickerObj, stickerFile) }
+        }
+        ReflectionUtils.getFieldByExtendType(clazz, Uri::class.java)?.apply {
+            isAccessible = true
+            runCatching { set(stickerObj, Uri.fromFile(stickerFile)) }
         }
     }
 
@@ -1959,7 +2107,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         mediaFile: File,
         mediaType: Int
     ): Any? {
-        val obj = instantiateObject(mediaDataClass) ?: return null
+        val obj = instantiateObjectSmart(mediaDataClass) ?: return null
         ReflectionUtils.findFieldUsingFilterIfExists(mediaDataClass) {
             it.type == File::class.java
         }?.apply {
@@ -2007,22 +2155,28 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         val actionUser = WppCore.getActionUser()
         if (actionUser != null && targetClass.isInstance(actionUser)) return actionUser
 
-        // Check fields of live WhatsApp objects (ActionUser, CurrentConversation, CurrentActivity)
+        val convDelegate = WppCore.getConversationDelegate()
+        if (convDelegate != null && targetClass.isInstance(convDelegate)) return convDelegate
+
+        // Check fields (depth 1 & depth 2) of live WhatsApp roots so Dagger-injected singletons are always found
         val roots = listOfNotNull(
             actionUser,
+            convDelegate,
             WppCore.getCurrentConversation(),
-            WppCore.getCurrentActivity()
+            WppCore.getCurrentActivity(),
+            Utils.application
         )
         for (root in roots) {
-            findFieldInstance(root, targetClass)?.let { return it }
+            findFieldInstance(root, targetClass, maxDepth = 2)?.let { return it }
         }
 
-        // Finally instantiate via constructor
-        return instantiateObject(targetClass)
+        return instantiateObjectSmart(targetClass)
     }
 
-    private fun findFieldInstance(holder: Any, targetClass: Class<*>): Any? {
+    private fun findFieldInstance(holder: Any, targetClass: Class<*>, maxDepth: Int): Any? {
+        // Pass 1: direct fields on holder
         var curr: Class<*>? = holder.javaClass
+        val nestedCandidates = if (maxDepth > 1) ArrayList<Any>(16) else null
         while (curr != null && curr != Any::class.java) {
             for (f in curr.declaredFields) {
                 if (f.type.isPrimitive) continue
@@ -2030,27 +2184,288 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                     f.isAccessible = true
                     val v = runCatching { f.get(holder) }.getOrNull()
                     if (v != null) return v
+                } else if (nestedCandidates != null && nestedCandidates.size < 48) {
+                    val tName = f.type.name
+                    if (!f.type.isArray &&
+                        !tName.startsWith("java.") &&
+                        !tName.startsWith("javax.") &&
+                        !tName.startsWith("kotlin.") &&
+                        !tName.startsWith("android.") &&
+                        !tName.startsWith("androidx.") &&
+                        !tName.startsWith("com.google.")
+                    ) {
+                        f.isAccessible = true
+                        val nested = runCatching { f.get(holder) }.getOrNull()
+                        if (nested != null && nested !== holder) {
+                            nestedCandidates.add(nested)
+                        }
+                    }
                 }
             }
             curr = curr.superclass
         }
+        // Pass 2: 2nd-level WhatsApp manager/component holders
+        if (nestedCandidates != null) {
+            for (nested in nestedCandidates) {
+                findFieldInstance(nested, targetClass, maxDepth = 1)?.let { return it }
+            }
+        }
         return null
     }
 
-    private fun instantiateObject(clazz: Class<*>): Any? {
+    private fun createSafeInterfaceProxy(iface: Class<*>): Any? {
         return runCatching {
+            Proxy.newProxyInstance(classLoader, arrayOf(iface)) { proxy, m, _ ->
+                when (m.name) {
+                    "equals" -> false
+                    "hashCode" -> System.identityHashCode(proxy)
+                    "toString" -> "WaeProxy(${iface.name})"
+                    else -> {
+                        val rt = m.returnType
+                        when {
+                            rt == Void.TYPE -> null
+                            rt == Boolean::class.javaPrimitiveType || rt == Boolean::class.javaObjectType -> false
+                            rt == Int::class.javaPrimitiveType || rt == Int::class.javaObjectType -> 0
+                            rt == Long::class.javaPrimitiveType || rt == Long::class.javaObjectType -> 0L
+                            rt == String::class.java -> ""
+                            List::class.java.isAssignableFrom(rt) -> ArrayList<Any>()
+                            Set::class.java.isAssignableFrom(rt) -> HashSet<Any>()
+                            Map::class.java.isAssignableFrom(rt) -> HashMap<Any, Any>()
+                            else -> ReflectionUtils.getDefaultValue(rt)
+                        }
+                    }
+                }
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Detects small WhatsApp options/flags value classes (such as `X.Buy` in WhatsApp 2.26.47+,
+     * which holds `boolean A06`, etc.) while keeping optional entity types (`FMessage`, `Key`, `Jid`,
+     * `View`, `Dialog`) nullable so WhatsApp doesn't enter unintended quote/UI branches.
+     */
+    private fun isOptionsValueStruct(pType: Class<*>): Boolean {
+        if (pType.isPrimitive || pType.isInterface || pType.isArray || pType.isEnum) return false
+        if (Modifier.isAbstract(pType.modifiers)) return false
+        val name = pType.name
+        if (name.startsWith("java.") || name.startsWith("javax.") ||
+            name.startsWith("android.") || name.startsWith("androidx.") ||
+            name.startsWith("kotlin.")
+        ) {
+            return false
+        }
+        if (runCatching { FMessageWpp.TYPE.isAssignableFrom(pType) }.getOrDefault(false)) return false
+        if (runCatching { FMessageWpp.Key.TYPE.isAssignableFrom(pType) }.getOrDefault(false)) return false
+        if (runCatching { FMessageWpp.UserJid.TYPE_JID.isAssignableFrom(pType) }.getOrDefault(false)) return false
+        if (android.content.Context::class.java.isAssignableFrom(pType)) return false
+        if (android.view.View::class.java.isAssignableFrom(pType)) return false
+        if (android.app.Dialog::class.java.isAssignableFrom(pType)) return false
+
+        val instFields = pType.declaredFields.filter { !Modifier.isStatic(it.modifiers) }
+        if (instFields.isEmpty() || instFields.size > 24) return false
+
+        val hasBooleanOrIntFlag = instFields.any {
+            it.type == Boolean::class.javaPrimitiveType ||
+                it.type == Boolean::class.javaObjectType
+        }
+        if (!hasBooleanOrIntFlag) return false
+
+        val simpleCount = instFields.count { f ->
+            val ft = f.type
+            ft.isPrimitive ||
+                ft.isEnum ||
+                Number::class.java.isAssignableFrom(ft) ||
+                ft == Boolean::class.javaObjectType ||
+                ft == String::class.java ||
+                Collection::class.java.isAssignableFrom(ft) ||
+                Map::class.java.isAssignableFrom(ft)
+        }
+        // Pure flag/config holder like X.Buy (majority primitive/value fields and zero SQLite/Context/FMessage fields)
+        val hasEntityField = instFields.any { f ->
+            val ft = f.type
+            runCatching {
+                FMessageWpp.TYPE.isAssignableFrom(ft) ||
+                    FMessageWpp.Key.TYPE.isAssignableFrom(ft) ||
+                    SQLiteDatabase::class.java.isAssignableFrom(ft) ||
+                    android.content.Context::class.java.isAssignableFrom(ft)
+            }.getOrDefault(false)
+        }
+        return !hasEntityField && simpleCount * 100 >= instFields.size * 65
+    }
+
+    /**
+     * Inspects an Android ART / Kotlin `NullPointerException`, identifies the exact null parameter
+     * (e.g. `'boolean X.Buy.A06' on a null object reference`) or nested field, populates a safe
+     * non-null instance, records the index for future 0ms calls, and signals the caller to retry!
+     */
+    private fun healNullArgAndRetry(
+        npe: NullPointerException,
+        paramTypes: Array<Class<*>>,
+        callArgs: Array<Any?>,
+        createdStructs: MutableList<Any>,
+        requiredIndices: MutableSet<Int>
+    ): Boolean {
+        val msg = npe.message.orEmpty()
+        val derefClassName = NPE_CLASS_REGEX.find(msg)?.groupValues?.getOrNull(1)
+        val derefClass = derefClassName?.let { cname ->
+            runCatching { Class.forName(cname, false, classLoader) }.getOrNull()
+        }
+
+        if (derefClassName != null) {
+            // 1. Direct parameter match in callArgs
+            for (idx in paramTypes.indices) {
+                if (callArgs[idx] != null) continue
+                val pType = paramTypes[idx]
+                val matches = pType.name == derefClassName ||
+                    (derefClass != null && (derefClass.isAssignableFrom(pType) || pType.isAssignableFrom(derefClass)))
+                if (matches) {
+                    val built = buildNonNullFallbackForType(pType, depth = 0) ?: continue
+                    callArgs[idx] = built
+                    requiredIndices.add(idx)
+                    if (!pType.isPrimitive && !pType.name.startsWith("java.")) {
+                        createdStructs.add(built)
+                    }
+                    return true
+                }
+            }
+
+            // 2. Nested null field inside one of our instantiated struct arguments
+            for (holder in ArrayList(createdStructs)) {
+                var c: Class<*>? = holder.javaClass
+                while (c != null && c != Any::class.java) {
+                    for (f in c.declaredFields) {
+                        if (Modifier.isStatic(f.modifiers) || f.type.isPrimitive) continue
+                        f.isAccessible = true
+                        if (runCatching { f.get(holder) }.getOrNull() != null) continue
+                        val ft = f.type
+                        val fieldMatches = ft.name == derefClassName ||
+                            (derefClass != null && (derefClass.isAssignableFrom(ft) || ft.isAssignableFrom(derefClass)))
+                        if (fieldMatches) {
+                            val built = buildNonNullFallbackForType(ft, depth = 1) ?: continue
+                            runCatching { f.set(holder, built) }
+                            if (!ft.name.startsWith("java.")) {
+                                createdStructs.add(built)
+                            }
+                            return true
+                        }
+                    }
+                    c = c.superclass
+                }
+            }
+        }
+
+        // 3. Kotlin Intrinsics.checkNotNullParameter ("Parameter specified as non-null is null: ... parameter <name>")
+        if (msg.contains("Parameter specified as non-null is null", ignoreCase = true)) {
+            for (idx in paramTypes.indices) {
+                if (callArgs[idx] != null) continue
+                val pType = paramTypes[idx]
+                if (runCatching { FMessageWpp.TYPE.isAssignableFrom(pType) || FMessageWpp.Key.TYPE.isAssignableFrom(pType) }.getOrDefault(false)) {
+                    continue
+                }
+                val built = buildNonNullFallbackForType(pType, depth = 0) ?: continue
+                callArgs[idx] = built
+                requiredIndices.add(idx)
+                if (!pType.isPrimitive && !pType.name.startsWith("java.")) {
+                    createdStructs.add(built)
+                }
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private fun buildNonNullFallbackForType(pType: Class<*>, depth: Int): Any? {
+        return when {
+            pType == Boolean::class.javaPrimitiveType || pType == Boolean::class.javaObjectType -> false
+            pType == Int::class.javaPrimitiveType || pType == Int::class.javaObjectType -> 0
+            pType == Long::class.javaPrimitiveType || pType == Long::class.javaObjectType -> 0L
+            pType == Float::class.javaPrimitiveType || pType == Float::class.javaObjectType -> 0f
+            pType == Double::class.javaPrimitiveType || pType == Double::class.javaObjectType -> 0.0
+            pType == Byte::class.javaPrimitiveType || pType == Byte::class.javaObjectType -> 0.toByte()
+            pType == Short::class.javaPrimitiveType || pType == Short::class.javaObjectType -> 0.toShort()
+            pType == String::class.java || pType == CharSequence::class.java -> ""
+            pType.isEnum -> pType.enumConstants?.firstOrNull()
+            List::class.java.isAssignableFrom(pType) || Collection::class.java.isAssignableFrom(pType) -> ArrayList<Any>()
+            Set::class.java.isAssignableFrom(pType) -> HashSet<Any>()
+            Map::class.java.isAssignableFrom(pType) -> HashMap<Any, Any>()
+            pType.isArray -> java.lang.reflect.Array.newInstance(pType.componentType!!, 0)
+            pType.isInterface -> createSafeInterfaceProxy(pType)
+            depth <= 2 -> instantiateObjectSmart(pType, depth + 1)
+            else -> null
+        }
+    }
+
+    private fun instantiateObjectSmart(clazz: Class<*>, depth: Int = 0): Any? {
+        if (clazz.isInterface) return createSafeInterfaceProxy(clazz)
+        if (clazz.isEnum) return clazz.enumConstants?.firstOrNull()
+
+        // 1. Zero-arg constructor
+        runCatching {
             val zeroArg = clazz.declaredConstructors.firstOrNull { it.parameterCount == 0 }
             if (zeroArg != null) {
                 zeroArg.isAccessible = true
-                return@runCatching zeroArg.newInstance()
+                return zeroArg.newInstance()
             }
-            val constructor = clazz.declaredConstructors.minByOrNull { it.parameterCount }
-                ?: return@runCatching null
-            constructor.isAccessible = true
-            val args = Array(constructor.parameterCount) { idx ->
-                ReflectionUtils.getDefaultValue(constructor.parameterTypes[idx])
+        }
+
+        // 2. Constructors sorted by fewest parameters — try non-null smart defaults first so Kotlin checkNotNullParameter succeeds
+        val sortedCtors = clazz.declaredConstructors.sortedBy { it.parameterCount }
+        for (ctor in sortedCtors) {
+            ctor.isAccessible = true
+            val pTypes = ctor.parameterTypes
+            runCatching {
+                val smartArgs = Array(pTypes.size) { idx ->
+                    val pt = pTypes[idx]
+                    if (runCatching { FMessageWpp.TYPE.isAssignableFrom(pt) || FMessageWpp.Key.TYPE.isAssignableFrom(pt) }.getOrDefault(false)) {
+                        null
+                    } else if (depth <= 2) {
+                        buildNonNullFallbackForType(pt, depth + 1)
+                    } else {
+                        ReflectionUtils.getDefaultValue(pt)
+                    }
+                }
+                return ctor.newInstance(*smartArgs)
             }
-            constructor.newInstance(*args)
+            runCatching {
+                val basicArgs = Array(pTypes.size) { idx ->
+                    ReflectionUtils.getDefaultValue(pTypes[idx])
+                }
+                return ctor.newInstance(*basicArgs)
+            }
+        }
+
+        // 3. Guaranteed Android ART Unsafe allocation fallback (never fails even if constructors validate arguments)
+        return allocateViaUnsafe(clazz)?.also { allocated ->
+            // Initialize collection/enum fields so getters don't NPE on uninitialized non-null Kotlin val properties
+            runCatching {
+                var c: Class<*>? = clazz
+                while (c != null && c != Any::class.java) {
+                    for (f in c.declaredFields) {
+                        if (Modifier.isStatic(f.modifiers) || f.type.isPrimitive) continue
+                        f.isAccessible = true
+                        val ft = f.type
+                        when {
+                            ft.isEnum -> ft.enumConstants?.firstOrNull()?.let { f.set(allocated, it) }
+                            List::class.java.isAssignableFrom(ft) -> f.set(allocated, ArrayList<Any>())
+                            Set::class.java.isAssignableFrom(ft) -> f.set(allocated, HashSet<Any>())
+                            Map::class.java.isAssignableFrom(ft) -> f.set(allocated, HashMap<Any, Any>())
+                        }
+                    }
+                    c = c.superclass
+                }
+            }
+        }
+    }
+
+    private fun allocateViaUnsafe(clazz: Class<*>): Any? {
+        if (Modifier.isAbstract(clazz.modifiers) || clazz.isInterface) return null
+        return runCatching {
+            val unsafeClass = Class.forName("sun.misc.Unsafe")
+            val theUnsafeField = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }
+            val unsafeObj = theUnsafeField.get(null)
+            val allocMethod = unsafeClass.getMethod("allocateInstance", Class::class.java)
+            allocMethod.invoke(unsafeObj, clazz)
         }.getOrNull()
     }
 
@@ -2828,6 +3243,8 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             Regex("^(\\d+(?::\\d{1,2})?(?:\\.\\d+)?)s?-(\\d+(?::\\d{1,2})?(?:\\.\\d+)?)s?$", RegexOption.IGNORE_CASE)
         private val DURATION_REGEX =
             Regex("^(\\d+(?:\\.\\d+)?)s$", RegexOption.IGNORE_CASE)
+        private val NPE_CLASS_REGEX =
+            Regex("'[^']*?\\s+([A-Za-z0-9_.\$]+)\\.[A-Za-z0-9_\$<>]+(?:\\([^)]*\\))?'\\s+on a null object reference")
 
         private val MODE_ALIASES = mapOf(
             "cortar" to WebpStickerEncoder.FitMode.CROP,

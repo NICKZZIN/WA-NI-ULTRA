@@ -248,8 +248,11 @@ object WebpStickerEncoder {
                     totalDurationMs = totalDurationMs
                 )
 
+                val isLastAttempt = stepIdx == ANIM_LADDER.lastIndex
                 val framePayloads = ArrayList<AnmfFramePayload>(timedFrames.size)
                 var anyAlpha = hasSourceAlpha
+                var runningBytes = 320
+                var exceededEarly = false
                 val refPixels = if (!hasSourceAlpha) IntArray(STICKER_SIZE * STICKER_SIZE) else null
                 val curPixels = if (!hasSourceAlpha) IntArray(STICKER_SIZE * STICKER_SIZE) else null
                 val refCanvasBmp = if (!hasSourceAlpha) {
@@ -318,6 +321,11 @@ object WebpStickerEncoder {
                                         delayMs = tf.delayMs
                                     )
                                 )
+                                runningBytes += bitstream.bytes.size + 24
+                                if (!isLastAttempt && runningBytes > MAX_ANIMATED_BYTES) {
+                                    exceededEarly = true
+                                    break
+                                }
                             } finally {
                                 if (cropBmp !== workingBmp) runCatching { cropBmp.recycle() }
                             }
@@ -328,6 +336,8 @@ object WebpStickerEncoder {
                 } finally {
                     runCatching { refCanvasBmp?.recycle() }
                 }
+
+                if (exceededEarly) continue
 
                 if (framePayloads.size < 2) {
                     throw IllegalStateException("Falha ao codificar quadros WebP do vídeo/GIF.")
@@ -341,7 +351,6 @@ object WebpStickerEncoder {
                     soundSha256Base64 = opts.soundSha256Base64
                 )
 
-                val isLastAttempt = stepIdx == ANIM_LADDER.lastIndex
                 if (muxed.size <= MAX_ANIMATED_BYTES || isLastAttempt) {
                     val actualAnimMs = framePayloads.sumOf { it.delayMs.toLong() }
                     onLog?.invoke(

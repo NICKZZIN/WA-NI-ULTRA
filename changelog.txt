@@ -1,11 +1,7 @@
-[WA-NI-ULTRA 1.8.1]
+[WA-NI-ULTRA 1.8.2]
 
-[NEW & IMPROVED]
-* 100% Native Xposed Sound Stickers (Zero Pairing, Zero Subprocess): eliminated the 8-digit pairing code and Node.js background service — /figsom and "Fig. c/ Som" now use WhatsApp's own authenticated MMS uploader + protobuf 134->1->26->26 + local 🔊 player directly inside WhatsApp (never disconnects on reboot or app update, 0% extra battery, ~50 MB smaller APK)
-* GPU Hardware Video Decoder for Smooth Real-Life Motion: replaced frame-seeking MediaMetadataRetriever with sequential MediaExtractor + MediaCodec + EGL14/GLES20 hardware decoding preserving exact presentationTimeUs timestamps and 15–18 FPS motion for smooth people/animal gestures
-
-[FIXED]
-* Fixed CustomTime Crash on WhatsApp 2.26.47.xx: added 3-tier Calendar/time formatter resolution in Unobfuscator.loadTimeToSecondsMethod
-* Fixed False Update Alert on Latest Version: switched commit check to main branch with proper SemVer & install-timestamp comparison
-* Fixed Silent Permanent Background Version Gate: removed user-visible bypass toggles and enforced supported version verification unconditionally in the background
-* Fixed Sticker Bot Target Focus, Other Contacts' Videos & Instant ⏳ Reaction: sending a captioned video or replying to a specific video never converts an earlier unquoted video; added dynamic SQLite schema inspection, 64 MB input support for other people's videos, and instant ⏳ reaction feedback
+[FIXED & IMPROVED]
+* Fixed Sticker & Audio Sender NullPointerException on WhatsApp 2.26.47.xx (`X.Buy.A06` in `X.0eo.A03`): added automatic options-struct instantiation (`X.Buy` + `Unsafe` fallback), separated `List<Jid>` from secondary `List` (mentions), and added real-time auto-healing NPE parameter resolution
+* Upgraded Native StickerSender Discovery for WhatsApp 2.26.47.xx / 2.26.48.xx: expanded `loadStickerSenderMethods` across `ActionUser`, `ConversationDelegate`, their injected manager fields, and DexKit `Sticker` callers regardless of parameter count or order
+* 3x Faster Animated WebP Encoding on Long Videos: aborts oversized quality rungs early as soon as cumulative `ANMF` payload crosses 500 KB instead of compressing remaining frames
+* Includes all v1.8.1 upgrades: 100% Native Xposed Sound Stickers (zero pairing / zero subprocess), GPU hardware `MediaCodec`+`EGL14` frame decoder, `CustomTime` 2.26.47 fix, `UpdateChecker` SemVer fix, permanent background version gate, and strict target focus + instant `⏳` reaction

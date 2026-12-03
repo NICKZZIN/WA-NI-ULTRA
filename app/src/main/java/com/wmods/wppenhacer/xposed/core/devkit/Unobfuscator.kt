@@ -3850,15 +3850,24 @@ object Unobfuscator {
                     StringMatchType.Contains,
                     "StickerGridViewItem.StickerLocal"
                 )
-                val stickerField = stickerLocalClass?.declaredFields?.firstOrNull { field ->
-                    !Modifier.isStatic(field.modifiers) &&
-                        !field.type.isPrimitive &&
-                        field.type != String::class.java &&
-                        field.type != Any::class.java
-                }
-                if (stickerField != null) {
+                val stickerField = stickerLocalClass?.declaredFields
+                    ?.filter { field ->
+                        !Modifier.isStatic(field.modifiers) &&
+                            !field.type.isPrimitive &&
+                            field.type != String::class.java &&
+                            field.type != Any::class.java &&
+                            !Number::class.java.isAssignableFrom(field.type)
+                    }
+                    ?.maxByOrNull { it.type.declaredFields.size }
+                if (stickerField != null && stickerField.type.declaredFields.size >= 5) {
                     return@getClass stickerField.type
                 }
+
+                findFirstClassUsingStrings(
+                    classLoader,
+                    StringMatchType.Contains,
+                    "plainFileHash="
+                )?.let { return@getClass it }
 
                 val styleClass = loadStickerStyleConstructor(classLoader).declaringClass
                 bridge.findClass {
@@ -3876,26 +3885,88 @@ object Unobfuscator {
     }
 
     @JvmStatic
-    fun loadStickerSenderMethod(classLoader: ClassLoader): Method? {
+    fun loadStickerSenderMethods(classLoader: ClassLoader): Array<Method> {
         return runCatching {
-            UnobfuscatorCache.getInstance().getMethod(classLoader) {
+            UnobfuscatorCache.getInstance().getMethods(classLoader) {
                 val stickerClass = loadStickerModelClass(classLoader)
                     ?: throw ClassNotFoundException("Sticker model class not found")
-                val actionUserClass = runCatching { loadActionUser(classLoader) }.getOrNull()
-                actionUserClass?.declaredMethods?.firstOrNull { m ->
-                    val params = m.parameterTypes
-                    params.contains(stickerClass) && params.any { List::class.java.isAssignableFrom(it) }
-                }?.let { return@getMethod it }
+                val jidBase = FMessageWpp.UserJid.TYPE_JID
+                val found = LinkedHashSet<Method>()
 
-                bridge.findMethod {
-                    matcher {
-                        addParamType(stickerClass.name)
-                        addParamType(List::class.java.name)
+                fun hasTargetRecipientParam(params: Array<Class<*>>): Boolean {
+                    return params.any { p ->
+                        List::class.java.isAssignableFrom(p) ||
+                            Collection::class.java.isAssignableFrom(p) ||
+                            jidBase.isAssignableFrom(p)
                     }
-                }.firstOrNull()?.getMethodInstance(classLoader)
-                    ?: throw NoSuchMethodException("StickerSender method not found")
+                }
+
+                fun scanClassHierarchy(startClass: Class<*>?) {
+                    var curr = startClass
+                    while (curr != null && curr != Any::class.java) {
+                        for (m in curr.declaredMethods) {
+                            val params = m.parameterTypes
+                            if (params.contains(stickerClass) && hasTargetRecipientParam(params)) {
+                                found.add(m)
+                            }
+                        }
+                        curr = curr.superclass
+                    }
+                }
+
+                // 1. Direct methods on ActionUser & its helper manager fields
+                val actionUserClass = runCatching { loadActionUser(classLoader) }.getOrNull()
+                scanClassHierarchy(actionUserClass)
+                if (actionUserClass != null) {
+                    for (f in actionUserClass.declaredFields) {
+                        if (!f.type.isPrimitive && !f.type.name.startsWith("java.") && !f.type.name.startsWith("android.")) {
+                            scanClassHierarchy(f.type)
+                        }
+                    }
+                }
+
+                // 2. Methods on ConversationDelegate & its helper manager fields
+                val convDelegateClass = runCatching {
+                    loadUserJidConversationDelegate(classLoader).declaringClass
+                }.getOrNull()
+                scanClassHierarchy(convDelegateClass)
+                if (convDelegateClass != null) {
+                    for (f in convDelegateClass.declaredFields) {
+                        if (!f.type.isPrimitive && !f.type.name.startsWith("java.") && !f.type.name.startsWith("android.")) {
+                            scanClassHierarchy(f.type)
+                        }
+                    }
+                }
+
+                // 3. DexKit callers/users of stickerClass that accept (Sticker + List/Collection/Jid) in ANY order/count
+                if (found.isEmpty()) {
+                    runCatching {
+                        val stickerData = bridge.getClassData(stickerClass)
+                        val callerMethods = stickerData?.methods?.flatMap { it.callers }.orEmpty()
+                        for (md in callerMethods) {
+                            if (!md.isMethod) continue
+                            val pNames = md.paramTypeNames
+                            if (pNames.contains(stickerClass.name)) {
+                                val mInst = runCatching { md.getMethodInstance(classLoader) }.getOrNull() ?: continue
+                                if (hasTargetRecipientParam(mInst.parameterTypes)) {
+                                    found.add(mInst)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (found.isEmpty()) {
+                    throw NoSuchMethodException("StickerSender methods not found")
+                }
+                found.toTypedArray()
             }
-        }.getOrNull()
+        }.getOrNull() ?: emptyArray()
+    }
+
+    @JvmStatic
+    fun loadStickerSenderMethod(classLoader: ClassLoader): Method? {
+        return loadStickerSenderMethods(classLoader).firstOrNull()
     }
 
     fun loadStickerVideoFrameMethod(classLoader: ClassLoader): Method {
