@@ -137,6 +137,12 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
     private var mediaSenderInstance: Any? = null
 
     @Volatile
+    private var mediaTaskRunnerMethod: Method? = null
+
+    @Volatile
+    private var mediaTaskRunnerInstance: Any? = null
+
+    @Volatile
     private var originFMessageField: Field? = null
 
     @Volatile
@@ -269,6 +275,21 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 }
             }
         }.onFailure { logDebug("resolveInternalSenders: mediaTypeMethod", it) }
+
+        runCatching {
+            val runner = Unobfuscator.loadMediaTaskRunnerMethod(classLoader)
+            if (runner != null) {
+                runner.isAccessible = true
+                mediaTaskRunnerMethod = runner
+                if (!Modifier.isStatic(runner.modifiers)) {
+                    runner.declaringClass.resolve().constructor {}.hookAll {
+                        after {
+                            if (instance != null) mediaTaskRunnerInstance = instance
+                        }
+                    }
+                }
+            }
+        }.onFailure { logDebug("resolveInternalSenders: mediaTaskRunnerMethod", it) }
 
         runCatching {
             originFMessageField = Unobfuscator.loadOriginFMessageField(classLoader).apply {
@@ -1001,7 +1022,9 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 }
                 sendSafeReaction(failTargetFm, "❌")
                 if (messageType == 0) {
-                    val msg = if (cmd == BotCmd.SOUND_STICKER) {
+                    val msg = if (earlyQuotedRowId > 0L) {
+                        "Não foi possível localizar/baixar os arquivos da mídia ou álbum marcado."
+                    } else if (cmd == BotCmd.SOUND_STICKER) {
                         "Para */figsom*, envie um vídeo/álbum com */figsom* na legenda ou responda (marque) o vídeo/álbum desejado."
                     } else {
                         "Para */fig*, envie uma foto, vídeo, GIF ou álbum com */fig* na legenda ou responda (marque) a mídia desejada."
@@ -1676,51 +1699,91 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             }
         }.getOrDefault(stickerFile)
 
-        val maxIdBefore = queryMaxMessageId(activeDb, effectiveChatRowId)
+        val globalMaxBefore = queryGlobalMaxMessageId(activeDb)
+        val chatMaxBefore = queryMaxMessageId(activeDb, effectiveChatRowId)
+
+        fun pollInsertedRowId(maxWaitSteps: Int, stepSleepMs: Long): Long {
+            if (activeDb == null || !activeDb.isOpen) return -1L
+            for (step in 1..maxWaitSteps) {
+                Thread.sleep(stepSleepMs)
+                if (effectiveChatRowId > 0L) {
+                    val chatNow = queryMaxMessageId(activeDb, effectiveChatRowId)
+                    if (chatNow > chatMaxBefore && chatMaxBefore >= 0L) return chatNow
+                }
+                val globalNow = queryGlobalMaxMessageId(activeDb)
+                if (globalNow > globalMaxBefore && globalMaxBefore >= 0L) return globalNow
+            }
+            return -1L
+        }
 
         // 1. Prefer Native StickerSender FIRST so animated WebP NEVER turns into a muted video bubble!
-        var stickerSent = invokeNativeStickerSender(
+        val invokedNative = invokeNativeStickerSender(
             targetJid = targetJid,
             stickerFile = stagedStickerFile,
             plainHash = plainHash,
             fileSize = webpBytes.size,
             isAnimated = isAnimated
         )
-        var newRowId = -1L
-        if (stickerSent && activeDb != null && effectiveChatRowId > 0L) {
-            for (step in 1..6) {
-                Thread.sleep(150L)
-                val maxNow = queryMaxMessageId(activeDb, effectiveChatRowId)
-                if (maxNow > maxIdBefore) {
-                    newRowId = maxNow
-                    break
+        var newRowId = if (invokedNative) pollInsertedRowId(maxWaitSteps = 12, stepSleepMs = 160L) else -1L
+        var stickerSent = newRowId > 0L
+
+        // 1b. If LID-migrated chat (e.g. @nicolas_cdn self-chat), also try LID JID if PhoneJid didn't insert
+        if (!stickerSent) {
+            val lidJid = WppCore.getUserJidFromPhoneJid(targetJid)
+            if (lidJid != null && lidJid !== targetJid) {
+                val invokedNativeLid = invokeNativeStickerSender(
+                    targetJid = lidJid,
+                    stickerFile = stagedStickerFile,
+                    plainHash = plainHash,
+                    fileSize = webpBytes.size,
+                    isAnimated = isAnimated
+                )
+                if (invokedNativeLid) {
+                    newRowId = pollInsertedRowId(maxWaitSteps = 10, stepSleepMs = 160L)
+                    stickerSent = newRowId > 0L
                 }
-            }
-            if (newRowId <= 0L) {
-                stickerSent = false
             }
         }
 
-        // 2. Fallback to MediaTypeSender with forced MEDIA_TYPE_STICKER (20)
+        // 2. Fallback to MediaTypeSender (executes returned X.1ZC WaAsyncTask + verifies real SQLite insertion!)
         if (!stickerSent) {
-            stickerSent = invokeMediaTypeSender(
+            val invokedMedia = invokeMediaTypeSender(
                 targetJid = targetJid,
                 mediaFile = stagedStickerFile,
                 mediaType = MEDIA_TYPE_STICKER,
                 sourceType = 0,
                 isVoiceNote = false
             )
-            if (stickerSent && activeDb != null && effectiveChatRowId > 0L) {
-                for (step in 1..6) {
-                    Thread.sleep(150L)
-                    val maxNow = queryMaxMessageId(activeDb, effectiveChatRowId)
-                    if (maxNow > maxIdBefore) {
-                        newRowId = maxNow
-                        break
-                    }
+            if (invokedMedia) {
+                newRowId = pollInsertedRowId(maxWaitSteps = 16, stepSleepMs = 180L)
+                stickerSent = newRowId > 0L
+            }
+        }
+
+        if (!stickerSent) {
+            val lidJid = WppCore.getUserJidFromPhoneJid(targetJid)
+            if (lidJid != null && lidJid !== targetJid) {
+                val invokedMediaLid = invokeMediaTypeSender(
+                    targetJid = lidJid,
+                    mediaFile = stagedStickerFile,
+                    mediaType = MEDIA_TYPE_STICKER,
+                    sourceType = 0,
+                    isVoiceNote = false
+                )
+                if (invokedMediaLid) {
+                    newRowId = pollInsertedRowId(maxWaitSteps = 14, stepSleepMs = 180L)
+                    stickerSent = newRowId > 0L
                 }
             }
         }
+
+        if (!stickerSent) {
+            StickerBotConsole.emitFromXposed(
+                Utils.application,
+                "Diagnóstico envio: nenhuma linha inserida no msgstore (sMethods=${stickerSenderMethods.size}, mMethod=${mediaTypeMethod?.declaringClass?.simpleName}.${mediaTypeMethod?.name}->${mediaTypeMethod?.returnType?.simpleName}, taskRunner=${mediaTaskRunnerMethod?.name ?: "auto"})."
+            )
+        }
+
         return Pair(stickerSent, newRowId)
     }
 
@@ -1747,6 +1810,98 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         }, 280L)
     }
 
+    private fun extractGenericElementClass(genericType: java.lang.reflect.Type?): Class<*>? {
+        val pt = genericType as? java.lang.reflect.ParameterizedType ?: return null
+        val arg = pt.actualTypeArguments.firstOrNull() ?: return null
+        return when (arg) {
+            is Class<*> -> arg
+            is java.lang.reflect.WildcardType -> arg.upperBounds.firstOrNull() as? Class<*>
+            else -> null
+        }
+    }
+
+    /**
+     * Executes the `WaAsyncTask` (`X.1ZC`) returned by `loadMediaTypeMethod` (`X.0eo.A03`) in WhatsApp 2.26.47+
+     * via WhatsApp's own `WaWorkers` task-runner AND direct `android.os.AsyncTask.executeOnExecutor` fallback!
+     */
+    private fun executeReturnedMediaTask(taskObj: Any?): Boolean {
+        if (taskObj == null || taskObj is Boolean || taskObj is Number || taskObj is String || taskObj is Collection<*>) {
+            return false
+        }
+        var executed = false
+
+        // 1. Official WaWorkers runner method from MessageReplyActivity.onActivityResult
+        val runner = mediaTaskRunnerMethod
+        if (runner != null && runner.parameterTypes.isNotEmpty() && runner.parameterTypes[0].isInstance(taskObj)) {
+            runCatching {
+                val runnerReceiver = if (Modifier.isStatic(runner.modifiers)) {
+                    null
+                } else {
+                    resolveInstanceForClass(runner.declaringClass, mediaTaskRunnerInstance)?.also {
+                        mediaTaskRunnerInstance = it
+                    }
+                }
+                if (Modifier.isStatic(runner.modifiers) || runnerReceiver != null) {
+                    val rParams = runner.parameterTypes
+                    val rArgs = Array<Any?>(rParams.size) { idx ->
+                        val pt = rParams[idx]
+                        when {
+                            idx == 0 -> taskObj
+                            pt.isArray -> java.lang.reflect.Array.newInstance(pt.componentType!!, 0)
+                            pt == Boolean::class.javaPrimitiveType || pt == Boolean::class.javaObjectType -> false
+                            pt == Int::class.javaPrimitiveType || pt == Int::class.javaObjectType -> 0
+                            else -> ReflectionUtils.getDefaultValue(pt)
+                        }
+                    }
+                    runner.invoke(runnerReceiver, *rArgs)
+                    executed = true
+                }
+            }
+        }
+
+        // 2. Direct android.os.AsyncTask field inside WaAsyncTask (`X.1ZC`) if still PENDING!
+        runCatching {
+            val asyncTask: android.os.AsyncTask<*, *, *>? = if (taskObj is android.os.AsyncTask<*, *, *>) {
+                taskObj
+            } else {
+                var foundTask: android.os.AsyncTask<*, *, *>? = null
+                var c: Class<*>? = taskObj.javaClass
+                while (c != null && c != Any::class.java && foundTask == null) {
+                    for (f in c.declaredFields) {
+                        if (Modifier.isStatic(f.modifiers)) continue
+                        if (android.os.AsyncTask::class.java.isAssignableFrom(f.type)) {
+                            f.isAccessible = true
+                            foundTask = f.get(taskObj) as? android.os.AsyncTask<*, *, *>
+                            if (foundTask != null) break
+                        }
+                    }
+                    c = c.superclass
+                }
+                foundTask
+            }
+
+            if (asyncTask != null && asyncTask.status == android.os.AsyncTask.Status.PENDING) {
+                @Suppress("DEPRECATION")
+                val execMethod = android.os.AsyncTask::class.java.getMethod(
+                    "executeOnExecutor",
+                    java.util.concurrent.Executor::class.java,
+                    Array<Any>::class.java
+                )
+                @Suppress("DEPRECATION")
+                execMethod.invoke(asyncTask, android.os.AsyncTask.THREAD_POOL_EXECUTOR, emptyArray<Any>())
+                executed = true
+            }
+        }
+
+        // 3. Direct Runnable fallback
+        if (!executed && taskObj is Runnable) {
+            Thread(taskObj, "WaeMediaTask").apply { isDaemon = true }.start()
+            executed = true
+        }
+
+        return executed
+    }
+
     private fun invokeMediaTypeSender(
         targetJid: Any,
         mediaFile: File,
@@ -1771,161 +1926,196 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
 
         val mediaUri = Uri.fromFile(mediaFile)
         val paramTypes = method.parameterTypes
-        val callArgs = arrayOfNulls<Any>(paramTypes.size)
+        val genericTypes = runCatching { method.genericParameterTypes }.getOrNull()
+        val listIndices = paramTypes.indices.filter { List::class.java.isAssignableFrom(paramTypes[it]) }
+
+        // Determine exact List<Jid> slot via generic ParameterizedType if preserved, else test both [last, first]
+        val explicitJidListIdx = listIndices.firstOrNull { idx ->
+            val elem = extractGenericElementClass(genericTypes?.getOrNull(idx))
+            elem != null && FMessageWpp.UserJid.TYPE_JID.isAssignableFrom(elem)
+        }
+        val candidateJidListSlots = when {
+            explicitJidListIdx != null -> listOf(explicitJidListIdx)
+            listIndices.size >= 2 -> listOf(listIndices.last(), listIndices.first())
+            listIndices.size == 1 -> listOf(listIndices.first())
+            else -> listOf(-1)
+        }
+
+        val activeDb = liveMsgStoreDb
+        val globalBefore = queryGlobalMaxMessageId(activeDb)
         val currentAct = WppCore.getCurrentConversation() ?: WppCore.getCurrentActivity()
         val app = Utils.application
-        val createdStructs = ArrayList<Any>(4)
-        var intOrder = 0
-        var listOrder = 0
+        val isStickerDispatch = !isVoiceNote && mediaType == MEDIA_TYPE_STICKER
+        var anyCallSucceeded = false
 
-        for (i in paramTypes.indices) {
-            val pType = paramTypes[i]
-            val mustBeNonNull = i in mediaSenderRequiredNonNullIndices
-            callArgs[i] = when {
-                List::class.java.isAssignableFrom(pType) -> {
-                    val v = if (listOrder == 0) {
+        for ((planIdx, jidListSlot) in candidateJidListSlots.withIndex()) {
+            val callArgs = arrayOfNulls<Any>(paramTypes.size)
+            val createdStructs = ArrayList<Any>(4)
+            var intOrder = 0
+
+            for (i in paramTypes.indices) {
+                val pType = paramTypes[i]
+                val mustBeNonNull = i in mediaSenderRequiredNonNullIndices
+                callArgs[i] = when {
+                    List::class.java.isAssignableFrom(pType) -> {
+                        val elem = extractGenericElementClass(genericTypes?.getOrNull(i))
+                        when {
+                            i == jidListSlot -> ArrayList(Collections.singletonList(targetJid))
+                            elem == Uri::class.java -> ArrayList(Collections.singletonList(mediaUri))
+                            mustBeNonNull -> ArrayList<Any>()
+                            else -> ArrayList<Any>()
+                        }
+                    }
+
+                    Collection::class.java.isAssignableFrom(pType) ->
                         ArrayList(Collections.singletonList(targetJid))
-                    } else if (mustBeNonNull) {
-                        ArrayList<Any>()
-                    } else {
-                        null
-                    }
-                    listOrder++
-                    v
-                }
 
-                Collection::class.java.isAssignableFrom(pType) ->
-                    ArrayList(Collections.singletonList(targetJid))
+                    FMessageWpp.UserJid.TYPE_JID.isAssignableFrom(pType) ->
+                        targetJid
 
-                FMessageWpp.UserJid.TYPE_JID.isAssignableFrom(pType) ->
-                    targetJid
+                    pType == Uri::class.java ->
+                        mediaUri
 
-                pType == Uri::class.java ->
-                    mediaUri
+                    pType == File::class.java ->
+                        mediaFile
 
-                pType == File::class.java ->
-                    mediaFile
-
-                pType == Int::class.javaPrimitiveType -> {
-                    val v = when (intOrder) {
-                        0 -> mediaType
-                        1 -> sourceType
-                        else -> 0
-                    }
-                    intOrder++
-                    v
-                }
-
-                pType == Int::class.javaObjectType -> {
-                    if (paramTypes.count { it == Int::class.javaPrimitiveType } < 2) {
+                    pType == Int::class.javaPrimitiveType -> {
                         val v = when (intOrder) {
                             0 -> mediaType
                             1 -> sourceType
-                            else -> if (mustBeNonNull) 0 else null
+                            else -> 0
                         }
                         intOrder++
                         v
-                    } else if (mustBeNonNull) {
-                        0
-                    } else {
-                        null
+                    }
+
+                    pType == Int::class.javaObjectType -> {
+                        if (paramTypes.count { it == Int::class.javaPrimitiveType } < 2) {
+                            val v = when (intOrder) {
+                                0 -> mediaType
+                                1 -> sourceType
+                                else -> if (mustBeNonNull) 0 else null
+                            }
+                            intOrder++
+                            v
+                        } else if (mustBeNonNull) {
+                            0
+                        } else {
+                            null
+                        }
+                    }
+
+                    pType == Boolean::class.javaPrimitiveType ->
+                        false
+
+                    pType == Boolean::class.javaObjectType ->
+                        if (mustBeNonNull) false else null
+
+                    pType == Long::class.javaPrimitiveType ->
+                        0L
+
+                    pType == Long::class.javaObjectType ->
+                        if (mustBeNonNull) 0L else null
+
+                    pType == String::class.java ->
+                        if (mustBeNonNull) "" else null
+
+                    currentAct != null && pType.isInstance(currentAct) ->
+                        currentAct
+
+                    pType.isInstance(app) ->
+                        app
+
+                    !pType.isPrimitive && !pType.isInterface &&
+                        !pType.name.startsWith("java.") && !pType.name.startsWith("android.") &&
+                        isMediaDataParameter(pType) -> {
+                        val actualClass = concreteMediaDataClass?.takeIf { pType.isAssignableFrom(it) } ?: pType
+                        createMediaDataObject(actualClass, mediaFile, mediaType)?.also { createdStructs.add(it) }
+                    }
+
+                    pType.isInterface -> {
+                        createSafeInterfaceProxy(pType)
+                    }
+
+                    android.app.Activity::class.java.isAssignableFrom(pType) -> {
+                        resolveInstanceForClass(pType, currentAct)
+                    }
+
+                    mustBeNonNull || isOptionsValueStruct(pType) -> {
+                        instantiateObjectSmart(pType)?.also { createdStructs.add(it) }
+                    }
+
+                    else -> ReflectionUtils.getDefaultValue(pType)
+                }
+            }
+
+            val latch = CountDownLatch(1)
+            var invokedOk = false
+            mainHandler.post {
+                try {
+                    if (isVoiceNote) sendingBotVoiceNote.set(true)
+                    if (isStickerDispatch) sendingBotSticker.set(true)
+
+                    var lastFailure: Throwable? = null
+                    for (attempt in 1..8) {
+                        try {
+                            val res = method.invoke(receiver, *callArgs)
+                            if (res != null) {
+                                executeReturnedMediaTask(res)
+                                if (isVoiceNote) {
+                                    applyVoiceNoteOrigin(res)
+                                }
+                            }
+                            invokedOk = true
+                            lastFailure = null
+                            break
+                        } catch (invErr: Throwable) {
+                            val cause = invErr.cause ?: invErr
+                            lastFailure = cause
+                            if (cause is NullPointerException && healNullArgAndRetry(
+                                    npe = cause,
+                                    paramTypes = paramTypes,
+                                    callArgs = callArgs,
+                                    createdStructs = createdStructs,
+                                    requiredIndices = mediaSenderRequiredNonNullIndices
+                                )
+                            ) {
+                                continue
+                            }
+                            break
+                        }
+                    }
+
+                    if (!invokedOk && lastFailure != null && planIdx == candidateJidListSlots.lastIndex) {
+                        logDebug("invokeMediaTypeSender failed (${method.name})", lastFailure)
+                        StickerBotConsole.emitFromXposed(
+                            app,
+                            "Aviso sender (${if (isVoiceNote) "áudio" else "sticker"}): ${lastFailure.javaClass.simpleName}: ${lastFailure.message}"
+                        )
+                    }
+                } finally {
+                    if (isVoiceNote) sendingBotVoiceNote.set(false)
+                    if (isStickerDispatch) sendingBotSticker.set(false)
+                    latch.countDown()
+                }
+            }
+            latch.await(6L, TimeUnit.SECONDS)
+
+            if (invokedOk) {
+                anyCallSucceeded = true
+                if (candidateJidListSlots.size == 1 || activeDb == null || !activeDb.isOpen) {
+                    return true
+                }
+                // Wait up to 900ms to see if this List<Jid> slot inserted into msgstore; if so, stop immediately!
+                for (w in 1..6) {
+                    Thread.sleep(150L)
+                    if (queryGlobalMaxMessageId(activeDb) > globalBefore) {
+                        return true
                     }
                 }
-
-                pType == Boolean::class.javaPrimitiveType ->
-                    false
-
-                pType == Boolean::class.javaObjectType ->
-                    if (mustBeNonNull) false else null
-
-                pType == Long::class.javaPrimitiveType ->
-                    0L
-
-                pType == Long::class.javaObjectType ->
-                    if (mustBeNonNull) 0L else null
-
-                pType == String::class.java ->
-                    if (mustBeNonNull) "" else null
-
-                currentAct != null && pType.isInstance(currentAct) ->
-                    currentAct
-
-                pType.isInstance(app) ->
-                    app
-
-                !pType.isPrimitive && !pType.isInterface &&
-                    !pType.name.startsWith("java.") && !pType.name.startsWith("android.") &&
-                    isMediaDataParameter(pType) -> {
-                    val actualClass = concreteMediaDataClass?.takeIf { pType.isAssignableFrom(it) } ?: pType
-                    createMediaDataObject(actualClass, mediaFile, mediaType)?.also { createdStructs.add(it) }
-                }
-
-                pType.isInterface -> {
-                    createSafeInterfaceProxy(pType)
-                }
-
-                android.app.Activity::class.java.isAssignableFrom(pType) -> {
-                    resolveInstanceForClass(pType, currentAct)
-                }
-
-                mustBeNonNull || isOptionsValueStruct(pType) -> {
-                    instantiateObjectSmart(pType)?.also { createdStructs.add(it) }
-                }
-
-                else -> ReflectionUtils.getDefaultValue(pType)
             }
         }
-
-        val latch = CountDownLatch(1)
-        var success = false
-        val isStickerDispatch = !isVoiceNote && mediaType == MEDIA_TYPE_STICKER
-        mainHandler.post {
-            try {
-                if (isVoiceNote) sendingBotVoiceNote.set(true)
-                if (isStickerDispatch) sendingBotSticker.set(true)
-
-                var lastFailure: Throwable? = null
-                for (attempt in 1..8) {
-                    try {
-                        val res = method.invoke(receiver, *callArgs)
-                        if (isVoiceNote && res != null) {
-                            applyVoiceNoteOrigin(res)
-                        }
-                        success = true
-                        lastFailure = null
-                        break
-                    } catch (invErr: Throwable) {
-                        val cause = invErr.cause ?: invErr
-                        lastFailure = cause
-                        if (cause is NullPointerException && healNullArgAndRetry(
-                                npe = cause,
-                                paramTypes = paramTypes,
-                                callArgs = callArgs,
-                                createdStructs = createdStructs,
-                                requiredIndices = mediaSenderRequiredNonNullIndices
-                            )
-                        ) {
-                            continue
-                        }
-                        break
-                    }
-                }
-
-                if (!success && lastFailure != null) {
-                    logDebug("invokeMediaTypeSender failed (${method.name})", lastFailure)
-                    StickerBotConsole.emitFromXposed(
-                        app,
-                        "Aviso sender (${if (isVoiceNote) "áudio" else "sticker"}): ${lastFailure.javaClass.simpleName}: ${lastFailure.message}"
-                    )
-                }
-            } finally {
-                if (isVoiceNote) sendingBotVoiceNote.set(false)
-                if (isStickerDispatch) sendingBotSticker.set(false)
-                latch.countDown()
-            }
-        }
-        latch.await(6L, TimeUnit.SECONDS)
-        return success
+        return anyCallSucceeded
     }
 
     private fun invokeNativeStickerSender(
@@ -1953,6 +2143,8 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         populateStickerModel(stickerObj, stickerFile, plainHash, fileSize, isAnimated)
         val currentAct = WppCore.getCurrentConversation() ?: WppCore.getCurrentActivity()
         val app = Utils.application
+        val activeDb = liveMsgStoreDb
+        val globalBefore = queryGlobalMaxMessageId(activeDb)
 
         for (sMethod in methods) {
             try {
@@ -1972,28 +2164,35 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                     ConcurrentHashMap.newKeySet()
                 }
                 val paramTypes = sMethod.parameterTypes
+                val genericTypes = runCatching { sMethod.genericParameterTypes }.getOrNull()
+                val hasDirectStickerParam = paramTypes.any { it == sClass || it.isAssignableFrom(sClass) && it != Any::class.java }
                 val callArgs = arrayOfNulls<Any>(paramTypes.size)
                 val createdStructs = ArrayList<Any>(4).apply { add(stickerObj) }
-                var listOrder = 0
+                var rawListOrder = 0
 
                 for (i in paramTypes.indices) {
                     val pType = paramTypes[i]
                     val mustBeNonNull = i in requiredSet
                     callArgs[i] = when {
-                        pType == sClass || pType.isAssignableFrom(sClass) -> stickerObj
-                        List::class.java.isAssignableFrom(pType) -> {
-                            val v = if (listOrder == 0) {
-                                ArrayList(Collections.singletonList(targetJid))
-                            } else if (mustBeNonNull) {
-                                ArrayList<Any>()
-                            } else {
-                                null
+                        pType == sClass || (pType != Any::class.java && pType.isAssignableFrom(sClass)) -> stickerObj
+                        List::class.java.isAssignableFrom(pType) || Collection::class.java.isAssignableFrom(pType) -> {
+                            val elem = extractGenericElementClass(genericTypes?.getOrNull(i))
+                            when {
+                                elem != null && (elem == sClass || elem.isAssignableFrom(sClass)) ->
+                                    ArrayList(Collections.singletonList(stickerObj))
+                                elem != null && FMessageWpp.UserJid.TYPE_JID.isAssignableFrom(elem) ->
+                                    ArrayList(Collections.singletonList(targetJid))
+                                !hasDirectStickerParam && rawListOrder == 0 -> {
+                                    rawListOrder++
+                                    ArrayList(Collections.singletonList(stickerObj))
+                                }
+                                rawListOrder <= 1 -> {
+                                    rawListOrder++
+                                    ArrayList(Collections.singletonList(targetJid))
+                                }
+                                else -> ArrayList<Any>()
                             }
-                            listOrder++
-                            v
                         }
-                        Collection::class.java.isAssignableFrom(pType) ->
-                            ArrayList(Collections.singletonList(targetJid))
                         FMessageWpp.UserJid.TYPE_JID.isAssignableFrom(pType) -> targetJid
                         pType == Int::class.javaPrimitiveType -> 0
                         pType == Int::class.javaObjectType -> if (mustBeNonNull) 0 else null
@@ -2013,13 +2212,16 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 }
 
                 val latch = CountDownLatch(1)
-                var sent = false
+                var invokedOk = false
                 mainHandler.post {
                     try {
                         for (attempt in 1..6) {
                             try {
-                                sMethod.invoke(receiver, *callArgs)
-                                sent = true
+                                val sRes = sMethod.invoke(receiver, *callArgs)
+                                if (sRes != null) {
+                                    executeReturnedMediaTask(sRes)
+                                }
+                                invokedOk = true
                                 break
                             } catch (invErr: Throwable) {
                                 val cause = invErr.cause ?: invErr
@@ -2042,7 +2244,15 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                     }
                 }
                 latch.await(4L, TimeUnit.SECONDS)
-                if (sent) return true
+                if (invokedOk) {
+                    if (activeDb == null || !activeDb.isOpen) return true
+                    for (w in 1..5) {
+                        Thread.sleep(140L)
+                        if (queryGlobalMaxMessageId(activeDb) > globalBefore) {
+                            return true
+                        }
+                    }
+                }
             } catch (t: Throwable) {
                 logDebug(t)
             }
@@ -2469,6 +2679,15 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         }.getOrNull()
     }
 
+    private fun queryGlobalMaxMessageId(db: SQLiteDatabase?): Long {
+        if (db == null || !db.isOpen) return -1L
+        return runCatching {
+            db.rawQuery("SELECT COALESCE(MAX(_id), 0) FROM message", null).use { cursor ->
+                if (cursor.moveToFirst()) cursor.getLong(0) else -1L
+            }
+        }.getOrDefault(-1L)
+    }
+
     private fun queryMaxMessageId(db: SQLiteDatabase?, chatRowId: Long): Long {
         if (db == null || !db.isOpen || chatRowId <= 0L) return -1L
         return runCatching {
@@ -2554,7 +2773,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
 
         val quoteAttempts = if (messageType == 0) 14 else 3
         for (qTry in 1..quoteAttempts) {
-            runCatching {
+            val queriedWithType = runCatching {
                 db.rawQuery(
                     "SELECT key_id, message_type FROM message_quoted WHERE message_row_id = ? LIMIT 1",
                     arrayOf(messageRowId.toString())
@@ -2562,6 +2781,20 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                     if (cursor.moveToFirst()) {
                         quotedKeyId = if (cursor.isNull(0)) null else cursor.getString(0)
                         if (!cursor.isNull(1)) quotedType = cursor.getInt(1)
+                    }
+                }
+                true
+            }.getOrDefault(false)
+
+            if (!queriedWithType) {
+                runCatching {
+                    db.rawQuery(
+                        "SELECT key_id FROM message_quoted WHERE message_row_id = ? LIMIT 1",
+                        arrayOf(messageRowId.toString())
+                    ).use { cursor ->
+                        if (cursor.moveToFirst() && !cursor.isNull(0)) {
+                            quotedKeyId = cursor.getString(0)
+                        }
                     }
                 }
             }
@@ -2659,10 +2892,10 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 )
             }
 
-            // Case B: Quoted message is visual media or an Album bubble — strictly resolve ONLY the quoted target!
+            // Case B: Quoted message is visual media or an Album bubble (including FMessageAlbum parent row 73/83/etc.)!
             if (quotedOriginalRowId > 0L && chatRowId > 0L) {
                 val cluster = expandAlbumCluster(db, chatRowId, quotedOriginalRowId, forwardOnly = false)
-                if (cluster.size >= 2 && cluster.first().rowId == quotedOriginalRowId) {
+                if (cluster.size >= 2 || (cluster.size == 1 && cluster[0].rowId != quotedOriginalRowId)) {
                     val batch = ArrayList<ResolvedMediaPair>(cluster.size)
                     for (item in cluster) {
                         if (item.timestamp > 0L && (nowMs - item.timestamp) > maxAgeMs) continue
@@ -2717,7 +2950,10 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
     }
 
     /**
-     * Finds all contiguous media rows belonging to the same WhatsApp Album / multi-send batch around [anchorRowId].
+     * Finds all media rows belonging to the same WhatsApp Album / multi-send batch around [anchorRowId]:
+     * 1. First queries WhatsApp's official `message_association` table (handles `FMessageAlbum` parent rows
+     *    such as `"📷 7 fotos"` where `anchorRowId` has `message_type = 73/83` and zero own `message_media` row!).
+     * 2. Falls back to contiguous sibling window scan (also handling non-media parent album container rows).
      */
     private fun expandAlbumCluster(
         db: SQLiteDatabase,
@@ -2726,6 +2962,14 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         forwardOnly: Boolean
     ): List<AlbumRowMeta> {
         if (!db.isOpen || chatRowId <= 0L || anchorRowId <= 0L) return emptyList()
+
+        // 1. Official WhatsApp Album association lookup (`message_association`)
+        val associatedRows = queryAssociatedAlbumRows(db, anchorRowId, forwardOnly)
+        if (associatedRows.isNotEmpty()) {
+            return associatedRows.take(MAX_ALBUM_ITEMS)
+        }
+
+        // 2. Contiguous window scan around anchorRowId
         val minId = if (forwardOnly) anchorRowId else (anchorRowId - 150L).coerceAtLeast(1L)
         val maxId = anchorRowId + 150L
         val rows = queryAlbumWindowRows(db, chatRowId, minId, maxId)
@@ -2733,17 +2977,48 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         if (anchorIdx < 0) return emptyList()
 
         val anchor = rows[anchorIdx]
-        if (anchor.messageType !in setOf(1, 3, 13)) return emptyList()
+
+        // If anchor is a parent Album container row (e.g. message_type = 73/83/101, not 1/3/13),
+        // gather all adjacent visual rows from the same sender within 20s of anchor.timestamp!
+        if (anchor.messageType !in setOf(1, 3, 13)) {
+            if (anchor.messageType == 0 || anchor.messageType == 2 || anchor.messageType == 20) {
+                return emptyList()
+            }
+            val gathered = ArrayList<AlbumRowMeta>()
+            if (!forwardOnly) {
+                var backIdx = anchorIdx - 1
+                while (backIdx >= 0 && gathered.size < MAX_ALBUM_ITEMS) {
+                    val r = rows[backIdx]
+                    if (r.fromMe != anchor.fromMe || abs(r.timestamp - anchor.timestamp) > 20_000L) break
+                    if (r.messageType in setOf(1, 3, 13)) {
+                        gathered.add(0, r)
+                    } else if (gathered.isNotEmpty()) {
+                        break
+                    }
+                    backIdx--
+                }
+            }
+            var fwdIdx = anchorIdx + 1
+            while (fwdIdx < rows.size && gathered.size < MAX_ALBUM_ITEMS) {
+                val r = rows[fwdIdx]
+                if (r.fromMe != anchor.fromMe || abs(r.timestamp - anchor.timestamp) > 20_000L) break
+                if (r.messageType in setOf(1, 3, 13)) {
+                    gathered.add(r)
+                } else if (gathered.isNotEmpty()) {
+                    break
+                }
+                fwdIdx++
+            }
+            return gathered
+        }
 
         var startIdx = anchorIdx
-        // If anchor already has a caption, in WhatsApp it may be Item #1 of a captioned album (so don't walk backward, only forward!)
         if (!forwardOnly && anchor.text.isBlank()) {
             while (startIdx > 0) {
                 val prev = rows[startIdx - 1]
                 val curr = rows[startIdx]
                 if (!areAlbumSiblings(anchor, prev, curr, allowEarlierCaption = true)) break
                 startIdx--
-                // If prev had the album caption, prev is Item #1 of the album -> stop walking further back!
                 if (prev.text.isNotBlank()) break
             }
         }
@@ -2756,7 +3031,74 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             endIdx++
         }
 
-        return rows.subList(startIdx, endIdx + 1)
+        return rows.subList(startIdx, endIdx + 1).filter { it.messageType in setOf(1, 3, 13) }
+    }
+
+    private fun queryAssociatedAlbumRows(
+        db: SQLiteDatabase,
+        anchorRowId: Long,
+        forwardOnly: Boolean
+    ): List<AlbumRowMeta> {
+        if (!db.isOpen || anchorRowId <= 0L) return emptyList()
+        return runCatching {
+            val childIds = LinkedHashSet<Long>()
+
+            // Case 1: anchorRowId IS the parent album message row (`parent_message_row_id`)
+            db.rawQuery(
+                "SELECT associated_message_row_id FROM message_association WHERE parent_message_row_id = ? ORDER BY associated_message_row_id ASC",
+                arrayOf(anchorRowId.toString())
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getLong(0)
+                    if (!forwardOnly || id >= anchorRowId) childIds.add(id)
+                }
+            }
+
+            // Case 2: anchorRowId is one of the child media rows inside the album
+            if (childIds.isEmpty() && !forwardOnly) {
+                var parentId = -1L
+                db.rawQuery(
+                    "SELECT parent_message_row_id FROM message_association WHERE associated_message_row_id = ? LIMIT 1",
+                    arrayOf(anchorRowId.toString())
+                ).use { c ->
+                    if (c.moveToFirst()) parentId = c.getLong(0)
+                }
+                if (parentId > 0L) {
+                    db.rawQuery(
+                        "SELECT associated_message_row_id FROM message_association WHERE parent_message_row_id = ? ORDER BY associated_message_row_id ASC",
+                        arrayOf(parentId.toString())
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            childIds.add(c.getLong(0))
+                        }
+                    }
+                }
+            }
+
+            if (childIds.isEmpty()) return@runCatching emptyList()
+
+            val idListSql = childIds.joinToString(",")
+            val out = ArrayList<AlbumRowMeta>(childIds.size)
+            db.rawQuery(
+                "SELECT _id, message_type, from_me, timestamp, text_data FROM message " +
+                    "WHERE _id IN ($idListSql) AND message_type IN (1, 3, 13) ORDER BY _id ASC",
+                null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    out.add(
+                        AlbumRowMeta(
+                            rowId = c.getLong(0),
+                            messageType = c.getInt(1),
+                            fromMe = c.getInt(2),
+                            timestamp = c.getLong(3),
+                            senderJidRowId = -1L,
+                            text = if (c.isNull(4)) "" else c.getString(4).orEmpty().trim()
+                        )
+                    )
+                }
+            }
+            out
+        }.getOrDefault(emptyList())
     }
 
     private fun areAlbumSiblings(

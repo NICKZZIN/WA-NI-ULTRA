@@ -65,7 +65,10 @@ object WebpStickerEncoder {
         AnimEncodingStep(maxFps = 15, quality = 32, detailSize = 384),
         AnimEncodingStep(maxFps = 15, quality = 26, detailSize = 336),
         AnimEncodingStep(maxFps = 14, quality = 21, detailSize = 288),
-        AnimEncodingStep(maxFps = 12, quality = 16, detailSize = 240)
+        AnimEncodingStep(maxFps = 12, quality = 16, detailSize = 240),
+        AnimEncodingStep(maxFps = 11, quality = 10, detailSize = 192),
+        AnimEncodingStep(maxFps = 10, quality = 6, detailSize = 160),
+        AnimEncodingStep(maxFps = 8, quality = 3, detailSize = 128)
     )
 
     enum class FitMode {

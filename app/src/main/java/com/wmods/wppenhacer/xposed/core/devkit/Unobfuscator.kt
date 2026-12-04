@@ -2156,6 +2156,51 @@ object Unobfuscator {
         }
     }
 
+    /**
+     * In WhatsApp 2.26.47+, `loadMediaTypeMethod` (`X.0eo.A03`) returns a `WaAsyncTask` (`X.1ZC`)
+     * that `MessageReplyActivity.onActivityResult` immediately schedules onto `WaWorkers`!
+     * This resolves that exact `WaWorkers` task-executor method if `loadMediaTypeMethod` returns a task.
+     */
+    @JvmStatic
+    fun loadMediaTaskRunnerMethod(classLoader: ClassLoader): Method? {
+        return runCatching {
+            UnobfuscatorCache.getInstance().getMethod(classLoader) {
+                val mediaMethod = loadMediaTypeMethod(classLoader)
+                val retType = mediaMethod.returnType
+                if (retType == Void.TYPE || List::class.java.isAssignableFrom(retType) || retType.isPrimitive) {
+                    throw NoSuchMethodException("MediaTypeMethod executes directly (returnType=${retType.name})")
+                }
+                val classMsgReplyAct = findFirstClassUsingName(
+                    classLoader,
+                    StringMatchType.EndsWith,
+                    "MessageReplyActivity"
+                )
+                val onActRes = classMsgReplyAct.getMethod(
+                    "onActivityResult",
+                    Int::class.java,
+                    Int::class.java,
+                    Intent::class.java
+                )
+                val methodData = bridge.getMethodData(onActRes)
+                    ?: throw NoSuchMethodException("onActivityResult data not found")
+
+                for (invoke in methodData.invokes) {
+                    if (!invoke.isMethod) continue
+                    val candidate = runCatching { invoke.getMethodInstance(classLoader) }.getOrNull() ?: continue
+                    if (candidate == mediaMethod) continue
+                    val pTypes = candidate.parameterTypes
+                    if (pTypes.isNotEmpty() &&
+                        pTypes[0] != Any::class.java &&
+                        pTypes[0].isAssignableFrom(retType)
+                    ) {
+                        return@getMethod candidate
+                    }
+                }
+                throw NoSuchMethodException("MediaTaskRunner method not found for ${retType.name}")
+            }
+        }.getOrNull()
+    }
+
     fun loadOriginFMessageField(classLoader: ClassLoader): Field {
         return UnobfuscatorCache.getInstance().getField(classLoader) {
             val result = bridge.findMethod {
@@ -3893,20 +3938,36 @@ object Unobfuscator {
                 val jidBase = FMessageWpp.UserJid.TYPE_JID
                 val found = LinkedHashSet<Method>()
 
-                fun hasTargetRecipientParam(params: Array<Class<*>>): Boolean {
-                    return params.any { p ->
-                        List::class.java.isAssignableFrom(p) ||
-                            Collection::class.java.isAssignableFrom(p) ||
-                            jidBase.isAssignableFrom(p)
+                fun acceptsStickerOrStickerList(m: Method): Boolean {
+                    if (m.parameterTypes.contains(stickerClass)) return true
+                    return runCatching {
+                        m.genericParameterTypes.any { gt ->
+                            val pt = gt as? java.lang.reflect.ParameterizedType ?: return@any false
+                            val raw = pt.rawType as? Class<*> ?: return@any false
+                            if (!Collection::class.java.isAssignableFrom(raw)) return@any false
+                            pt.actualTypeArguments.any { arg ->
+                                arg == stickerClass ||
+                                    (arg as? java.lang.reflect.WildcardType)?.upperBounds?.contains(stickerClass) == true
+                            }
+                        }
+                    }.getOrDefault(false)
+                }
+
+                fun hasTargetRecipientParam(m: Method): Boolean {
+                    val params = m.parameterTypes
+                    val listCount = params.count { List::class.java.isAssignableFrom(it) || Collection::class.java.isAssignableFrom(it) }
+                    if (params.contains(stickerClass)) {
+                        return listCount >= 1 || params.any { jidBase.isAssignableFrom(it) }
                     }
+                    // If sticker is passed as List<Sticker>, require either a 2nd List<Jid> or a Jid parameter
+                    return listCount >= 2 || params.any { jidBase.isAssignableFrom(it) }
                 }
 
                 fun scanClassHierarchy(startClass: Class<*>?) {
                     var curr = startClass
                     while (curr != null && curr != Any::class.java) {
                         for (m in curr.declaredMethods) {
-                            val params = m.parameterTypes
-                            if (params.contains(stickerClass) && hasTargetRecipientParam(params)) {
+                            if (acceptsStickerOrStickerList(m) && hasTargetRecipientParam(m)) {
                                 found.add(m)
                             }
                         }
@@ -3914,13 +3975,20 @@ object Unobfuscator {
                     }
                 }
 
-                // 1. Direct methods on ActionUser & its helper manager fields
+                // 1. Direct methods on ActionUser & its helper manager fields (depth 1 & depth 2)
                 val actionUserClass = runCatching { loadActionUser(classLoader) }.getOrNull()
                 scanClassHierarchy(actionUserClass)
                 if (actionUserClass != null) {
                     for (f in actionUserClass.declaredFields) {
-                        if (!f.type.isPrimitive && !f.type.name.startsWith("java.") && !f.type.name.startsWith("android.")) {
-                            scanClassHierarchy(f.type)
+                        val ft = f.type
+                        if (!ft.isPrimitive && !ft.name.startsWith("java.") && !ft.name.startsWith("android.")) {
+                            scanClassHierarchy(ft)
+                            for (f2 in ft.declaredFields) {
+                                val ft2 = f2.type
+                                if (!ft2.isPrimitive && !ft2.name.startsWith("java.") && !ft2.name.startsWith("android.")) {
+                                    scanClassHierarchy(ft2)
+                                }
+                            }
                         }
                     }
                 }
@@ -3938,17 +4006,22 @@ object Unobfuscator {
                     }
                 }
 
-                // 3. DexKit callers/users of stickerClass that accept (Sticker + List/Collection/Jid) in ANY order/count
+                // 3. DexKit methods reading fields of stickerClass or calling stickerClass
                 if (found.isEmpty()) {
                     runCatching {
-                        val stickerData = bridge.getClassData(stickerClass)
-                        val callerMethods = stickerData?.methods?.flatMap { it.callers }.orEmpty()
-                        for (md in callerMethods) {
-                            if (!md.isMethod) continue
-                            val pNames = md.paramTypeNames
-                            if (pNames.contains(stickerClass.name)) {
+                        val sampleField = stickerClass.declaredFields.firstOrNull {
+                            !Modifier.isStatic(it.modifiers) && it.type == String::class.java
+                        }
+                        if (sampleField != null) {
+                            val fieldReaders = bridge.findMethod {
+                                matcher {
+                                    addUsingField(DexSignUtil.getFieldDescriptor(sampleField), UsingType.Read)
+                                }
+                            }
+                            for (md in fieldReaders) {
+                                if (!md.isMethod) continue
                                 val mInst = runCatching { md.getMethodInstance(classLoader) }.getOrNull() ?: continue
-                                if (hasTargetRecipientParam(mInst.parameterTypes)) {
+                                if (acceptsStickerOrStickerList(mInst) && hasTargetRecipientParam(mInst)) {
                                     found.add(mInst)
                                 }
                             }

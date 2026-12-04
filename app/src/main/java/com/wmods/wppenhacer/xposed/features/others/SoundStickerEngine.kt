@@ -623,15 +623,8 @@ object SoundStickerEngine {
     private fun queryMaxId(db: SQLiteDatabase?, chatRowId: Long): Long {
         if (db == null || !db.isOpen) return -1L
         return runCatching {
-            if (chatRowId > 0L) {
-                db.rawQuery(
-                    "SELECT COALESCE(MAX(_id), 0) FROM message WHERE chat_row_id = ?",
-                    arrayOf(chatRowId.toString())
-                ).use { c -> if (c.moveToFirst()) c.getLong(0) else -1L }
-            } else {
-                db.rawQuery("SELECT COALESCE(MAX(_id), 0) FROM message", null)
-                    .use { c -> if (c.moveToFirst()) c.getLong(0) else -1L }
-            }
+            db.rawQuery("SELECT COALESCE(MAX(_id), 0) FROM message", null)
+                .use { c -> if (c.moveToFirst()) c.getLong(0) else -1L }
         }.getOrDefault(-1L)
     }
 
@@ -642,17 +635,11 @@ object SoundStickerEngine {
     ): Long {
         if (db == null || !db.isOpen || afterRowId < 0L) return -1L
         return runCatching {
-            val sql = if (chatRowId > 0L) {
-                "SELECT _id FROM message WHERE chat_row_id = ? AND _id > ? AND from_me = 1 AND message_type = 2 ORDER BY _id DESC LIMIT 1"
-            } else {
-                "SELECT _id FROM message WHERE _id > ? AND from_me = 1 AND message_type = 2 ORDER BY _id DESC LIMIT 1"
-            }
-            val args = if (chatRowId > 0L) {
-                arrayOf(chatRowId.toString(), afterRowId.toString())
-            } else {
+            // Search globally across any chat_row_id so @lid vs @s.whatsapp.net self-chat mapping never misses the temp row!
+            db.rawQuery(
+                "SELECT _id FROM message WHERE _id > ? AND from_me = 1 AND message_type = 2 ORDER BY _id DESC LIMIT 1",
                 arrayOf(afterRowId.toString())
-            }
-            db.rawQuery(sql, args).use { c -> if (c.moveToFirst()) c.getLong(0) else -1L }
+            ).use { c -> if (c.moveToFirst()) c.getLong(0) else -1L }
         }.getOrDefault(-1L)
     }
 

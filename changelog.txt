@@ -1,7 +1,7 @@
-[WA-NI-ULTRA 1.8.2]
+[WA-NI-ULTRA 1.8.3]
 
 [FIXED & IMPROVED]
-* Fixed Sticker & Audio Sender NullPointerException on WhatsApp 2.26.47.xx (`X.Buy.A06` in `X.0eo.A03`): added automatic options-struct instantiation (`X.Buy` + `Unsafe` fallback), separated `List<Jid>` from secondary `List` (mentions), and added real-time auto-healing NPE parameter resolution
-* Upgraded Native StickerSender Discovery for WhatsApp 2.26.47.xx / 2.26.48.xx: expanded `loadStickerSenderMethods` across `ActionUser`, `ConversationDelegate`, their injected manager fields, and DexKit `Sticker` callers regardless of parameter count or order
-* 3x Faster Animated WebP Encoding on Long Videos: aborts oversized quality rungs early as soon as cumulative `ANMF` payload crosses 500 KB instead of compressing remaining frames
-* Includes all v1.8.1 upgrades: 100% Native Xposed Sound Stickers (zero pairing / zero subprocess), GPU hardware `MediaCodec`+`EGL14` frame decoder, `CustomTime` 2.26.47 fix, `UpdateChecker` SemVer fix, permanent background version gate, and strict target focus + instant `⏳` reaction
+* Fixed Media & Sticker Task Execution in WhatsApp 2.26.47.xx (`X.1ZC` `WaAsyncTask`): `X.0eo.A03` constructs and returns a `WaAsyncTask` (`X.1ZC`) rather than dispatching inline — resolved and invoked WhatsApp's `WaWorkers` task runner + `AsyncTask.executeOnExecutor(THREAD_POOL_EXECUTOR)` + generic `List<Jid>` / `List<Sticker>` disambiguation + `@lid` fallback
+* Fixed Strict SQLite Delivery Verification: `sendStickerBubble` now verifies real `msgstore.db` row insertion before reporting success (eliminating false `✅`/`🔊` reactions when nothing was inserted)
+* Fixed Replying to Grouped Media Albums (`📷 7 fotos`): added `message_association` parent/child lookup and `FMessageAlbum` container support so replying `/fig` or `/figsom` to an album resolves all items cleanly
+* Guaranteed `<= 500 KB` Ceiling on Heavy 9–10s Videos: added compact emergency VP8 rungs at the bottom of `ANIM_LADDER` so full-screen 10s clips never exceed WhatsApp's 500 KB animated sticker protocol limit (previously `644 KB`)
