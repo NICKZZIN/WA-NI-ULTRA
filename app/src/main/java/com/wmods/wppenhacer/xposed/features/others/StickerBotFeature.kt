@@ -21,7 +21,10 @@ import androidx.core.content.ContextCompat
 import com.highcapable.kavaref.KavaRef.Companion.resolve
 import com.highcapable.yukihookapi.extension.kavaref.hook
 import com.highcapable.yukihookapi.extension.kavaref.hookAll
+import com.wmods.wppenhacer.BuildConfig
 import com.wmods.wppenhacer.R
+import com.wmods.wppenhacer.receivers.WAFReceiver
+import com.wmods.wppenhacer.utils.SoundBotClient
 import com.wmods.wppenhacer.utils.StickerBotConsole
 import com.wmods.wppenhacer.utils.WebpStickerEncoder
 import com.wmods.wppenhacer.xposed.core.Feature
@@ -681,6 +684,9 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             return
         }
 
+        // Pre-wake On-Demand Baileys engine in parallel while GPU decodes & encodes WebP!
+        wakeBotEngineInBackground(app)
+
         val useSqlAlbum = sqlAlbumRows.size >= 2 && sqlAlbumRows.size >= mediaItems.size && activeDb != null && activeDb.isOpen
         val totalCount = if (useSqlAlbum) {
             minOf(sqlAlbumRows.size, MAX_ALBUM_ITEMS)
@@ -734,7 +740,11 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 file.extension.equals("gif", ignoreCase = true) ||
                 file.parentFile?.name?.contains("Gif", ignoreCase = true) == true
             val isVidItem = isVideoFile(file) || effType == 3 || isGifItem
-            val itemWithAudio = wantSound && isVidItem && !isGifItem
+            if (wantSound && (!isVidItem || isGifItem)) {
+                // Fig. c/ Som is exclusively for videos with audio; skip photos/GIFs inside mixed albums
+                continue
+            }
+            val itemWithAudio = wantSound
             val itemOpts = parseStickerOptions(
                 rawText = if (itemWithAudio) "/figsom" else "/fig",
                 isSoundCmd = itemWithAudio,
@@ -972,7 +982,8 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 return
             }
 
-            // Immediately show ⏳ hourglass BEFORE media download/transcode so the user always sees instant feedback!
+            // Immediately show ⏳ hourglass and wake On-Demand engine BEFORE media download/transcode!
+            wakeBotEngineInBackground(Utils.application)
             val earlyQuotedRowId = peekQuotedTargetRowId(db, rowId, messageType)
             val earlyAnchorRowId = if (earlyQuotedRowId > 0L) earlyQuotedRowId else rowId
             val commandFm = resolveFMessageByRowOrKey(db, rowId, keyId, chatJid)
@@ -983,6 +994,15 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             }
             sendSafeReaction(earlyReactionFm, "⏳")
 
+            if (cmd == BotCmd.SOUND_STICKER && !isSoundEngineEnabled()) {
+                markCommandCompleted(keyId)
+                val offMsg = "🔊 Figurinhas com Som (/figsom | /ss) estão desativadas no Painel do Bot WA-NI-ULTRA."
+                StickerBotConsole.emitFromXposed(Utils.application, offMsg)
+                sendSafeReaction(earlyReactionFm, "❌")
+                if (fromMe) Utils.showToast(offMsg, Toast.LENGTH_LONG)
+                return
+            }
+
             val resolution = resolveMediaBatchForCommand(
                 db = db,
                 messageRowId = rowId,
@@ -990,11 +1010,10 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 messageType = messageType,
                 wantSound = cmd == BotCmd.SOUND_STICKER
             )
-            val mediaBatch = resolution.batch.filter { it.visualFile.exists() }
+            val rawBatch = resolution.batch.filter { it.visualFile.exists() }
 
-            if (mediaBatch.isEmpty()) {
+            if (rawBatch.isEmpty()) {
                 if (resolution.pendingOwnMedia) {
-                    // Still transcoding/downloading this captioned media; leave keyId incomplete so updateWithOnConflict retries!
                     StickerBotConsole.emitFromXposed(
                         Utils.application,
                         "Aguardando o WhatsApp finalizar o processamento/download da mídia..."
@@ -1025,9 +1044,9 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                     val msg = if (earlyQuotedRowId > 0L) {
                         "Não foi possível localizar/baixar os arquivos da mídia ou álbum marcado."
                     } else if (cmd == BotCmd.SOUND_STICKER) {
-                        "Para */figsom*, envie um vídeo/álbum com */figsom* na legenda ou responda (marque) o vídeo/álbum desejado."
+                        "Para */figsom* (*/ss*), envie um vídeo/álbum com o comando na legenda ou responda (marque) um vídeo com som."
                     } else {
-                        "Para */fig*, envie uma foto, vídeo, GIF ou álbum com */fig* na legenda ou responda (marque) a mídia desejada."
+                        "Para */fig* (*/s*), envie uma foto, vídeo, GIF ou álbum com o comando na legenda ou responda (marque) a mídia desejada."
                     }
                     StickerBotConsole.emitFromXposed(Utils.application, msg)
                     if (fromMe) {
@@ -1037,13 +1056,28 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 return
             }
 
+            // /figsom (/ss) is EXCLUSIVELY for videos with sound!
+            val mediaBatch = if (cmd == BotCmd.SOUND_STICKER) {
+                rawBatch.filter { it.isVideo && !it.isGif }
+            } else {
+                rawBatch
+            }
+
             markCommandCompleted(keyId)
-            val isAlbumBatch = mediaBatch.size > 1
-            val anchorRowForReaction = mediaBatch.first().sourceRowId.takeIf { it > 0L }
+            val anchorRowForReaction = rawBatch.first().sourceRowId.takeIf { it > 0L }
                 ?: resolution.anchorRowId.takeIf { it > 0L }
                 ?: rowId
             val reactionTargetFm = resolveFMessageByRowOrKey(db, anchorRowForReaction, null, chatJid) ?: commandFm
 
+            if (mediaBatch.isEmpty()) {
+                val onlyVideoMsg = "🔊 O comando /figsom (/ss) é exclusivo para vídeos com som! Para fotos ou GIFs sem som, use /fig ou /s."
+                StickerBotConsole.emitFromXposed(Utils.application, onlyVideoMsg)
+                sendSafeReaction(reactionTargetFm, "❌")
+                if (fromMe) Utils.showToast(onlyVideoMsg, Toast.LENGTH_LONG)
+                return
+            }
+
+            val isAlbumBatch = mediaBatch.size > 1
             if (isAlbumBatch) {
                 val albumMsg = "📦 Álbum detectado (${mediaBatch.size} mídias)! Criando figurinhas..."
                 StickerBotConsole.emitFromXposed(Utils.application, albumMsg)
@@ -1060,22 +1094,11 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                     Thread.sleep(450L)
                 }
                 val parsedOpts = parseStickerOptions(rawText, cmd == BotCmd.SOUND_STICKER, mediaPair.isVideo)
-                val wantAudio = cmd == BotCmd.SOUND_STICKER &&
-                    (mediaPair.separateAudioFile != null || (mediaPair.isVideo && !mediaPair.isGif))
-
-                if (!isAlbumBatch && cmd == BotCmd.SOUND_STICKER && !wantAudio) {
-                    val warnMsg = if (mediaPair.isGif) {
-                        "GIFs do WhatsApp não possuem som 🔇 Enviando figurinha animada sem som."
-                    } else {
-                        "Foto não possui som próprio 🔇 Responda a um áudio com */figsom* para combinar foto + áudio. Enviando figurinha normal."
-                    }
-                    StickerBotConsole.emitFromXposed(Utils.application, warnMsg)
-                    if (fromMe) Utils.showToast(warnMsg, Toast.LENGTH_LONG)
-                }
+                val wantAudio = cmd == BotCmd.SOUND_STICKER
 
                 val (ok, sentWithSound) = createAndDeliverSticker(
                     mediaFile = mediaPair.visualFile,
-                    separateAudioFile = mediaPair.separateAudioFile,
+                    separateAudioFile = null,
                     isVideo = mediaPair.isVideo,
                     isGif = mediaPair.isGif,
                     withAudio = wantAudio,
@@ -1359,8 +1382,11 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                     )
                 } else {
                     val reason = AudioOpusConverter.lastError ?: "sem áudio audível"
-                    StickerBotConsole.emitFromXposed(app, "Aviso no áudio ($reason); enviando figurinha sem som.")
-                    opusFile = null
+                    val noAudioMsg = "🔇 Este vídeo não possui áudio ($reason)! Para vídeos sem som, use /fig ou /s."
+                    StickerBotConsole.emitFromXposed(app, noAudioMsg)
+                    if (fromMe && !suppressPerItemToast) Utils.showToast(noAudioMsg, Toast.LENGTH_LONG)
+                    if (manageReactionsInternally) sendSafeReaction(fMessage, "❌")
+                    return Pair(false, false)
                 }
             }
 
@@ -1509,6 +1535,44 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
      * - If `separateAudioMode` (`/figsom separado`) is requested or protobuf wrapping falls back on
      *   a remote chat, dispatches the synchronized 48 kHz Opus voice note right below the sticker.
      */
+    private fun wakeBotEngineInBackground(app: Context) {
+        Thread({
+            runCatching {
+                if (SoundBotClient.getStatus(350) == null) {
+                    app.sendBroadcast(
+                        Intent(WAFReceiver.ACTION_WAKE_SOUNDBOT).setPackage(BuildConfig.APPLICATION_ID)
+                    )
+                }
+            }
+        }, "WaeBotWake").apply { isDaemon = true }.start()
+    }
+
+    private fun ensureBotEngineAwake(app: Context): SoundBotClient.StatusResult? {
+        var st = SoundBotClient.getStatus(900)
+        if (st == null) {
+            StickerBotConsole.emitFromXposed(app, "Acordando motor sob demanda (hiberna sozinho após o envio)...")
+            runCatching {
+                app.sendBroadcast(
+                    Intent(WAFReceiver.ACTION_WAKE_SOUNDBOT).setPackage(BuildConfig.APPLICATION_ID)
+                )
+            }
+            for (waitStep in 1..24) {
+                Thread.sleep(450L)
+                st = SoundBotClient.getStatus(800)
+                if (st != null && st.state != "starting") break
+            }
+        }
+        if (st != null && (st.state == "connecting" || st.state == "hibernating" || st.state == "starting")) {
+            SoundBotClient.pokeNetwork()
+            for (waitStep in 1..18) {
+                Thread.sleep(450L)
+                st = SoundBotClient.getStatus(800)
+                if (st?.state == "connected" || st?.state == "waiting_pair" || st?.state == "logged_out") break
+            }
+        }
+        return st
+    }
+
     private fun deliverMediaToChat(
         stickerFile: File,
         webpBytes: ByteArray,
@@ -1524,18 +1588,6 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
     ): Boolean {
         val app = Utils.application
         if (chatRawJid.isNullOrBlank()) return false
-        val targetJid = WppCore.createUserJid(chatRawJid)
-        if (targetJid == null) {
-            StickerBotConsole.emitFromXposed(app, "JID inválido para envio: $chatRawJid")
-            return false
-        }
-
-        val activeDb = db ?: liveMsgStoreDb
-        val effectiveChatRowId = if (chatRowId > 0L) {
-            chatRowId
-        } else {
-            resolveChatRowIdByJid(activeDb, chatRawJid)
-        }
 
         val hasAudio = opusFile != null && opusFile.exists() && opusFile.length() > 0
         val myRawJid = WppCore.getMyUserJid()?.let { it.phoneRawString ?: it.userRawString }
@@ -1544,143 +1596,63 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             (!myLidRaw.isNullOrBlank() && chatRawJid.substringBefore('@') == myLidRaw.substringBefore('@'))
 
         val opusBytes = if (hasAudio) opusFile!!.readBytes() else null
-        val soundSha256Base64 = if (opusBytes != null && opusBytes.isNotEmpty()) {
+        if (opusBytes != null && opusBytes.isNotEmpty()) {
             val sha = MessageDigest.getInstance("SHA-256").digest(opusBytes)
-            Base64.encodeToString(sha, Base64.NO_WRAP).also { shaB64 ->
-                SoundStickerEngine.saveLocalStickerSound(shaB64, opusBytes, plainHash)
-            }
-        } else {
-            null
+            val shaB64 = Base64.encodeToString(sha, Base64.NO_WRAP)
+            SoundStickerEngine.saveLocalStickerSound(shaB64, opusBytes, plainHash)
         }
 
-        // Path A: 100% Native Xposed Official Sound Sticker (ZERO pairing, ZERO background service!)
-        if (hasAudio && !separateAudioMode && isSoundEngineEnabled() && opusBytes != null) {
-            if (SoundStickerEngine.isProtoHookReady()) {
-                val uploadJidRaw = myRawJid?.takeIf { it.isNotBlank() } ?: chatRawJid
-                val uploadJidObj = WppCore.createUserJid(uploadJidRaw) ?: targetJid
-                val uploadChatRowId = resolveChatRowIdByJid(activeDb, uploadJidRaw).takeIf { it > 0L } ?: effectiveChatRowId
+        ensureBotEngineAwake(app)
 
+        // Path A: /figsom | /ss — Exclusive Video with Embedded Sound 🔊
+        if (hasAudio && opusBytes != null) {
+            StickerBotConsole.emitFromXposed(app, "Enviando Figurinha com Som 🔊 pelo motor sob demanda...")
+            val sendRes = SoundBotClient.sendSoundSticker(
+                chatJid = chatRawJid,
+                isSelfChat = isSelfChat,
+                keyId = commandKeyId,
+                webpBytes = webpBytes,
+                opusBytes = opusBytes,
+                durationMs = durationMs,
+                isAnimated = isAnimated,
+                packName = getPackName(),
+                author = getAuthorName()
+            )
+            if (sendRes.ok) {
                 StickerBotConsole.emitFromXposed(
                     app,
-                    "Subindo trilha Ogg/Opus 48kHz via uploader nativo do WhatsApp (sem pareamento)..."
+                    "Figurinha com Som 🔊 entregue no WhatsApp! (Motor voltará a hibernar em 90s sem uso)"
                 )
-                val audioProto = SoundStickerEngine.uploadAndBuildAudioMessageProto(
-                    opusFile = opusFile!!,
-                    opusBytes = opusBytes,
-                    db = activeDb,
-                    uploadChatRowId = uploadChatRowId
-                ) {
-                    invokeMediaTypeSender(
-                        targetJid = uploadJidObj,
-                        mediaFile = opusFile,
-                        mediaType = MEDIA_TYPE_AUDIO,
-                        sourceType = AUDIO_ORIGIN_VOICE_NOTE,
-                        isVoiceNote = true
-                    )
-                }
-
-                if (audioProto != null) {
-                    var sentRowId = -1L
-                    val wrappedSent = SoundStickerEngine.sendWrappedSoundSticker(
-                        webpBytes = webpBytes,
-                        audioMessageProto = audioProto,
-                        isAnimated = isAnimated
-                    ) {
-                        val (sent, newRow) = sendStickerBubble(
-                            targetJid = targetJid,
-                            stickerFile = stickerFile,
-                            webpBytes = webpBytes,
-                            plainHash = plainHash,
-                            isAnimated = isAnimated,
-                            activeDb = activeDb,
-                            effectiveChatRowId = effectiveChatRowId
-                        )
-                        sentRowId = newRow
-                        sent
-                    }
-
-                    if (wrappedSent) {
-                        val actualDbHash = queryMediaFileHashByRowId(activeDb, sentRowId)
-                        SoundStickerEngine.bindSentStickerRowToSound(sentRowId, plainHash, soundSha256Base64)
-                        if (!actualDbHash.isNullOrBlank() && actualDbHash != plainHash) {
-                            SoundStickerEngine.bindSentStickerRowToSound(sentRowId, actualDbHash, soundSha256Base64)
-                        }
-                        refreshVisibleConversationList()
-                        StickerBotConsole.emitFromXposed(
-                            app,
-                            "Figurinha com Som 🔊 nativa entregue no WhatsApp (134->1->26->26 + player local ativo)!"
-                        )
-                        return true
-                    }
-                } else {
-                    StickerBotConsole.emitFromXposed(
-                        app,
-                        "Aviso: não foi possível capturar credenciais MMS do áudio; usando entrega local + fallback."
-                    )
-                }
+                return true
+            } else {
+                StickerBotConsole.emitFromXposed(app, "Erro no envio (/figsom | /ss): ${sendRes.error}")
+                Utils.showToast(sendRes.error, Toast.LENGTH_LONG)
+                return false
             }
-
-            // Fallback if MMS audio upload timed out: still deliver sticker + bind local tap-to-play + send voice note on remote chats
-            val (fallbackSent, fallbackRowId) = sendStickerBubble(
-                targetJid = targetJid,
-                stickerFile = stickerFile,
-                webpBytes = webpBytes,
-                plainHash = plainHash,
-                isAnimated = isAnimated,
-                activeDb = activeDb,
-                effectiveChatRowId = effectiveChatRowId
-            )
-            if (fallbackSent) {
-                val actualDbHash = queryMediaFileHashByRowId(activeDb, fallbackRowId)
-                SoundStickerEngine.bindSentStickerRowToSound(fallbackRowId, plainHash, soundSha256Base64)
-                if (!actualDbHash.isNullOrBlank() && actualDbHash != plainHash) {
-                    SoundStickerEngine.bindSentStickerRowToSound(fallbackRowId, actualDbHash, soundSha256Base64)
-                }
-                refreshVisibleConversationList()
-                if (!isSelfChat) {
-                    Thread.sleep(400L)
-                    invokeMediaTypeSender(
-                        targetJid = targetJid,
-                        mediaFile = opusFile!!,
-                        mediaType = MEDIA_TYPE_AUDIO,
-                        sourceType = AUDIO_ORIGIN_VOICE_NOTE,
-                        isVoiceNote = true
-                    )
-                }
-            }
-            return fallbackSent
         }
 
-        // Path B: Plain sticker (/fig or /figsom separado)
-        val (stickerSent, _) = sendStickerBubble(
-            targetJid,
-            stickerFile,
-            webpBytes,
-            plainHash,
-            isAnimated,
-            activeDb,
-            effectiveChatRowId
+        // Path B: /fig | /s — Static Image, Silent Video, GIF, or Album item (without sound)
+        StickerBotConsole.emitFromXposed(app, "Enviando Figurinha (${if (isAnimated) "animada" else "estática"}) pelo motor sob demanda...")
+        val plainRes = SoundBotClient.sendPlainSticker(
+            chatJid = chatRawJid,
+            isSelfChat = isSelfChat,
+            keyId = commandKeyId,
+            webpBytes = webpBytes,
+            isAnimated = isAnimated,
+            packName = getPackName(),
+            author = getAuthorName()
         )
-        if (stickerSent) {
-            StickerBotConsole.emitFromXposed(app, "Figurinha enviada em segundo plano para $chatRawJid!")
-        } else {
-            StickerBotConsole.emitFromXposed(app, "Não foi possível enviar a figurinha automaticamente.")
-        }
-
-        if (hasAudio && separateAudioMode) {
-            Thread.sleep(450L)
-            val audioSent = invokeMediaTypeSender(
-                targetJid = targetJid,
-                mediaFile = opusFile!!,
-                mediaType = MEDIA_TYPE_AUDIO,
-                sourceType = AUDIO_ORIGIN_VOICE_NOTE,
-                isVoiceNote = true
+        if (plainRes.ok) {
+            StickerBotConsole.emitFromXposed(
+                app,
+                "Figurinha enviada no WhatsApp! (Motor voltará a hibernar em 90s sem uso)"
             )
-            if (audioSent) {
-                StickerBotConsole.emitFromXposed(app, "Nota de voz Opus 48kHz enviada separadamente!")
-            }
+            return true
+        } else {
+            StickerBotConsole.emitFromXposed(app, "Erro no envio (/fig | /s): ${plainRes.error}")
+            Utils.showToast(plainRes.error, Toast.LENGTH_LONG)
+            return false
         }
-        return stickerSent
     }
 
     private fun sendStickerBubble(
@@ -3440,8 +3412,8 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             ?.let(::normalizeToken)
             ?: return null
         return when (firstToken) {
-            "fig", "figurinha", "s", "sticker" -> BotCmd.STICKER
-            "figsom", "som", "fs", "figaudio" -> BotCmd.SOUND_STICKER
+            "fig", "s", "figurinha", "sticker" -> BotCmd.STICKER
+            "figsom", "ss", "som", "fs", "figaudio" -> BotCmd.SOUND_STICKER
             "limites", "limite", "ajuda", "menu", "comandos" -> BotCmd.LIMITS
             else -> null
         }
@@ -3628,25 +3600,24 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         private val LIMITS_MESSAGE = """
             🤖 *WA-NI-ULTRA — Comandos e Limites*
             
-            🖼️ */fig* — Figurinha de Foto, Vídeo, GIF ou Álbum (sem som)
-            • Envie na legenda, respondendo à mídia/álbum ou logo após enviar.
+            🖼️ */fig* ou */s* — Figurinha de Foto, Vídeo sem som, GIF ou Álbum
+            • Envie na legenda ou respondendo (marcando) a mídia/álbum.
             • Modos opcionais: _cortar_ (padrão 512×512), _inteiro_ (sem cortar), _esticar_, _redondo_
-            • Trecho opcional: _/fig 2-7_ (do 2s ao 7s) ou _/fig 5s_
-            • Legenda opcional: _/fig redondo amarelo bom dia_
+            • Trecho opcional: _/s 2-7_ (do 2s ao 7s) ou _/fig 5s_
+            • Legenda opcional: _/s redondo amarelo bom dia_
             
-            🔊 */figsom* — Figurinha com Áudio
-            • Envie ou responda a um *vídeo* ou *álbum* com */figsom* (inclusive vídeos antigos!).
-            • Ou envie uma *foto/vídeo* com */figsom* respondendo a um *áudio*.
-            • Opções: _/figsom 2-10_, _/figsom parada_ (vídeo vira fig parada com até 10s de som), _/figsom longo_ (até 15s animada / 20s parada).
-            • Dica rápida: segure em cima de qualquer mídia (ou dentro de um álbum) para usar os botões *Figurinha* e *Fig. c/ Som*!
+            🔊 */figsom* ou */ss* — Exclusivo para Vídeos com Som
+            • Envie ou responda (marque) um *vídeo com áudio* ou *álbum de vídeos* usando */figsom* ou */ss*.
+            • Opções: _/ss 2-10_, _/ss parada_ (quadro do vídeo vira fig parada com até 10s de som), _/ss longo_ (até 15s animada / 20s parada).
+            • Dica rápida: segure em cima de qualquer mídia (ou álbum) para usar os botões *Figurinha* e *Fig. c/ Som*!
+            
+            ⚡ *Modo Sob Demanda (0% Bateria em Repouso):*
+            • O motor só desperta quando um comando é usado no chat e hiberna automaticamente após 90s sem uso.
             
             📏 */limites* — Limites Reais do WhatsApp:
             • *Foto (estática):* recorte 512×512 px · máx. *100 KB*
-            • *Vídeo / GIF (.webp animado):* recorte 512×512 px · até *10s* (decodificação GPU contínua 15–18 FPS / q=90 adaptativo) · máx. *500 KB* (entrada até *64 MB*)
-            • *Áudio embutido (.opus separado do WebP — 100% nativo sem pareamento):*
-              - Animada (vídeo): até *10s* sincronizados (ou *15s* com _/figsom longo_)
-              - Parada (foto ou _/figsom parada_): até *10s* (ou *20s* com _/figsom parada longo_)
-              - Formato: Ogg/Opus 48 kHz 64 kbps VBR · limite próprio de *256 KB* (não desconta dos 500 KB da imagem!)
+            • *Vídeo / GIF (.webp animado):* recorte 512×512 px · até *10s* (GPU 15–18 FPS) · máx. *500 KB* (entrada até *64 MB*)
+            • *Áudio embutido (.opus separado do WebP):* Ogg/Opus 48 kHz 64 kbps VBR · limite próprio de *256 KB*
         """.trimIndent()
     }
 }

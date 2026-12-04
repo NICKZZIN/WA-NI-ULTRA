@@ -3,14 +3,19 @@
 Módulo Xposed completo para **WhatsApp** e **WhatsApp Business** (via LSPosed / Vector / YukiHookAPI 1.5), **100% gratuito**, **100% traduzido em Português** e com **Bot de Figurinhas e Áudio integrado** — sem chaves de API externas, sem pareamento e sem planos pagos.
 
 - **Telegram:** [@NickC137](https://t.me/NickC137)
-- **Versão atual:** `1.8.3`
+- **Versão atual:** `1.8.4`
 
 ---
 
-## Principais Novidades (v1.8.3)
+## Principais Novidades (v1.8.4)
 
-### 1. Bot de Figurinhas + Motor 100% Nativo Xposed de Figurinhas com Som Reais (`/figsom`) e Suporte a Álbuns
-- **Figurinhas com Som 100% Oficiais do WhatsApp SEM Pareamento (Motor Nativo Xposed):** usa diretamente a sessão autenticada e o uploader MMS do próprio WhatsApp + empacotamento protobuf `134 › 1 › 26 › 26` + `streamingSidecar` HKDFv3 + player local `🔊` instantâneo. **Zero código de 8 dígitos**, nunca desconecta ao reiniciar o celular ou atualizar o app, gasta **0% de bateria extra** e deixa o APK **~50 MB mais leve**!
+### 1. Bot Sob Demanda (0% Bateria em Repouso) + Sessão Blindada + Atalhos `/s` e `/ss`
+- **Motor Sob Demanda com Hibernação Automática:** o Xposed vigia o chat com `0%` de gasto de bateria e **só acorda o motor Baileys no exato momento em que um comando é enviado**, voltando a hibernar automaticamente 90s após o envio (`0 MB` de RAM e `0%` de bateria parada!).
+- **Conexão Blindada (À prova de reinício do celular, quedas de Wi-Fi e atualizações):** espelhamento triplo automático da sessão (`sessao` interna + `sessao_mirror` + `Documents`/`Download`), `makeCacheableSignalKeyStore`, reconexão imediata via `NetworkCallback` ao alternar Wi-Fi/4G e proteção contra desconexões falsas no boot.
+- **Comandos no WhatsApp:**
+  - **`/fig`** ou **`/s`** — Figurinha sem som (fotos estáticas, vídeos sem áudio, GIFs e álbuns inteiros).
+  - **`/figsom`** ou **`/ss`** — **Exclusivo para vídeos com som** (animação + áudio Ogg/Opus 48 kHz embutidos na mesma figurinha oficial `🔊`).
+  - **`/limites`** — exibe todos os limites de foto, vídeo e áudio.
 - **Suporte Completo a Álbuns do WhatsApp + 2 Botões na Barra de Reações:**
   - Os comandos **`/fig`** e **`/figsom`** reconhecem **Álbuns de Mídia** (4+ fotos/vídeos agrupados): basta responder ao álbum no chat ou enviar o álbum com o comando na legenda (com reações progressivas `⏳` › `2️⃣`..`🔟` › `✅`/`🔊`).
   - Ao segurar o dedo em qualquer mídia única **ou em álbuns**, aparecem **2 botões compactos** logo abaixo dos emojis de reação: **`Figurinha`** (para fotos, GIFs e vídeos sem som) e **`Fig. c/ Som`** (para vídeos com áudio embutido 🔊).

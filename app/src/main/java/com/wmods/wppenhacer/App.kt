@@ -35,6 +35,9 @@ class App : ModuleApplication() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        if (Application.getProcessName().endsWith(":soundbot")) {
+            return
+        }
         installCrashHandler()
         var sharedPreferences: SharedPreferences? = null
 

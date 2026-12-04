@@ -1,5 +1,6 @@
 package com.wmods.wppenhacer.activities
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
@@ -8,7 +9,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.text.Editable
 import android.text.TextWatcher
@@ -27,11 +30,16 @@ import com.wmods.wppenhacer.BuildConfig
 import com.wmods.wppenhacer.R
 import com.wmods.wppenhacer.activities.base.BaseActivity
 import com.wmods.wppenhacer.databinding.ActivityStickerBotBinding
+import com.wmods.wppenhacer.service.SoundStickerBotService
+import com.wmods.wppenhacer.utils.SoundBotClient
 import com.wmods.wppenhacer.utils.StickerBotConsole
 import com.wmods.wppenhacer.utils.WebpStickerEncoder
 import com.wmods.wppenhacer.xposed.features.others.StickerBotFeature
 import com.wmods.wppenhacer.xposed.utils.AudioOpusConverter
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -40,6 +48,8 @@ import java.util.Locale
 class StickerBotActivity : BaseActivity() {
 
     private lateinit var binding: ActivityStickerBotBinding
+    private var statusPollerJob: Job? = null
+    private val seenDaemonLogs = LinkedHashSet<String>()
 
     private val logListener: (List<String>) -> Unit = { lines ->
         runOnUiThread {
@@ -49,12 +59,20 @@ class StickerBotActivity : BaseActivity() {
 
     private val xposedLogReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == StickerBotConsole.ACTION_BOT_LOG) {
-                val line = intent.getStringExtra(StickerBotConsole.EXTRA_LOG_LINE) ?: return
-                StickerBotConsole.appendRaw(line)
+            when (intent.action) {
+                StickerBotConsole.ACTION_BOT_LOG -> {
+                    val line = intent.getStringExtra(StickerBotConsole.EXTRA_LOG_LINE) ?: return
+                    StickerBotConsole.appendRaw(line)
+                }
+                SoundStickerBotService.ACTION_ENGINE_STATE_CHANGED -> {
+                    syncSoundSwitchFromPrefs()
+                }
             }
         }
     }
+
+    private val notificationPermLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
 
     private val pickMediaLauncher =
         registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -91,17 +109,28 @@ class StickerBotActivity : BaseActivity() {
         )
         val savedPhone = prefs.getString(PREF_SAVED_SELF_PHONE, "+55") ?: "+55"
         binding.editSelfPhone.setText(savedPhone)
+        binding.editPairPhone.setText(savedPhone)
 
         val soundEngineEnabled = prefs.getBoolean(StickerBotFeature.PREF_SOUND_ENGINE_ENABLED, true)
         binding.switchSoundEngineEnabled.isChecked = soundEngineEnabled
-        updateSoundStatusLabel(soundEngineEnabled)
+
+        // If not paired yet on disk, wake daemon when opening the panel so generating the 8-digit code is instant;
+        // if ALREADY paired on disk, keep it hibernating at 0% battery until a command or logout is triggered!
+        val (hasDiskSession, diskPhone) = SoundBotClient.readSavedSessionFromDisk(this)
+        if (hasDiskSession) {
+            renderHibernatingPairedState(diskPhone)
+        } else {
+            requestNotificationPermissionIfNeeded()
+            SoundStickerBotService.start(this)
+        }
 
         var updatingSwitches = false
+        var syncingPhones = false
 
         binding.switchBotEnabled.setOnCheckedChangeListener { _, checked ->
             prefs.edit { putBoolean(StickerBotFeature.PREF_BOT_ENABLED, checked) }
             StickerBotConsole.append(
-                if (checked) "Bot integrado ATIVADO."
+                if (checked) "Bot integrado ATIVADO (/fig, /s, /figsom, /ss)."
                 else "Bot integrado DESATIVADO."
             )
             notifyPrefsUpdated()
@@ -110,12 +139,92 @@ class StickerBotActivity : BaseActivity() {
         binding.switchSoundEngineEnabled.setOnCheckedChangeListener { _, checked ->
             if (updatingSwitches) return@setOnCheckedChangeListener
             prefs.edit { putBoolean(StickerBotFeature.PREF_SOUND_ENGINE_ENABLED, checked) }
-            updateSoundStatusLabel(checked)
             StickerBotConsole.append(
-                if (checked) "Figurinhas com Som ATIVADAS (100% nativo no WhatsApp · sem pareamento)."
-                else "Figurinhas com Som DESATIVADAS (apenas /fig sem som ativo)."
+                if (checked) "Figurinhas com Som (/figsom e /ss) PERMITIDAS."
+                else "Figurinhas com Som DESATIVADAS (apenas /fig e /s sem som ativos)."
             )
             notifyPrefsUpdated()
+        }
+
+        binding.btnGeneratePairCode.setOnClickListener {
+            val rawPhone = binding.editPairPhone.text?.toString().orEmpty()
+            val digits = rawPhone.filter { it.isDigit() }
+            if (digits.length < 10) {
+                Toast.makeText(this, R.string.sticker_bot_phone_hint, Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            requestNotificationPermissionIfNeeded()
+            SoundStickerBotService.start(this)
+
+            binding.btnGeneratePairCode.isEnabled = false
+            binding.tvSoundEngineStatus.setText(R.string.sound_engine_status_starting)
+            StickerBotConsole.append("Solicitando código de pareamento de 8 dígitos para +$digits...")
+            lifecycleScope.launch(Dispatchers.IO) {
+                for (attempt in 1..16) {
+                    if (SoundBotClient.getStatus(700, keepAwake = true) != null) break
+                    delay(500L)
+                }
+                val pairRes = SoundBotClient.requestPairingCode(digits)
+                withContext(Dispatchers.Main) {
+                    binding.btnGeneratePairCode.isEnabled = true
+                    if (!pairRes.ok) {
+                        StickerBotConsole.append("Aviso pareamento: ${pairRes.error}")
+                        Toast.makeText(this@StickerBotActivity, pairRes.error, Toast.LENGTH_LONG).show()
+                        return@withContext
+                    }
+                    if (pairRes.alreadyConnected) {
+                        renderConnectedActiveState(pairRes.userPhone)
+                        Toast.makeText(
+                            this@StickerBotActivity,
+                            "Já conectado em +${pairRes.userPhone}!",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        return@withContext
+                    }
+                    binding.tvPairingCodeValue.text = pairRes.pairingCode
+                    binding.cardPairingCodeBox.visibility = View.VISIBLE
+                    copyTextToClipboard("Código WhatsApp", pairRes.pairingCode.replace("-", ""))
+                    StickerBotConsole.append("Código gerado: ${pairRes.pairingCode} (copiado! Toque na notificação do WhatsApp e cole).")
+                    Toast.makeText(
+                        this@StickerBotActivity,
+                        "Código ${pairRes.pairingCode} copiado! Cole no WhatsApp › Aparelhos conectados.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+
+        binding.btnCopyPairCode.setOnClickListener {
+            val code = binding.tvPairingCodeValue.text?.toString().orEmpty().replace("-", "")
+            if (code.isNotEmpty()) {
+                copyTextToClipboard("Código WhatsApp", code)
+                Toast.makeText(this, R.string.copied_to_clipboard, Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        binding.btnLogoutSoundEngine.setOnClickListener {
+            binding.btnLogoutSoundEngine.isEnabled = false
+            SoundStickerBotService.start(this)
+            lifecycleScope.launch(Dispatchers.IO) {
+                for (attempt in 1..12) {
+                    if (SoundBotClient.getStatus(700, keepAwake = true) != null) break
+                    delay(450L)
+                }
+                SoundBotClient.logout()
+                // Also wipe disk mirrors directly in case daemon was hibernating
+                runCatching {
+                    File(filesDir, "soundbot_data/sessao").deleteRecursively()
+                    File(filesDir, "soundbot_data/sessao_mirror").deleteRecursively()
+                    for (ext in SoundStickerBotService.collectExternalSessionBackupDirs(this@StickerBotActivity)) {
+                        ext.deleteRecursively()
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    binding.btnLogoutSoundEngine.isEnabled = true
+                    renderUnpairedWaitingState("")
+                    StickerBotConsole.append("Sessão desconectada. Gere um novo código de 8 dígitos quando quiser conectar.")
+                }
+            }
         }
 
         binding.switchSelfOnly.setOnCheckedChangeListener { _, checked ->
@@ -151,7 +260,7 @@ class StickerBotActivity : BaseActivity() {
                     putBoolean(StickerBotFeature.PREF_BOT_SELF_ONLY, false)
                     putBoolean(StickerBotFeature.PREF_BOT_ALLOW_PRIVATE, true)
                 }
-                StickerBotConsole.append("Outras pessoas agora podem usar /fig, /figsom e /limites no seu chat privado!")
+                StickerBotConsole.append("Outras pessoas agora podem usar /fig, /s, /figsom, /ss e /limites no privado!")
             } else {
                 val groupsActive = binding.switchAllowGroups.isChecked
                 binding.switchSelfOnly.isChecked = !groupsActive
@@ -235,7 +344,23 @@ class StickerBotActivity : BaseActivity() {
         })
 
         binding.editSelfPhone.addTextChangedListener(SimpleTextWatcher { value ->
+            if (syncingPhones) return@SimpleTextWatcher
+            syncingPhones = true
             prefs.edit { putString(PREF_SAVED_SELF_PHONE, value) }
+            if (binding.editPairPhone.text?.toString() != value) {
+                binding.editPairPhone.setText(value)
+            }
+            syncingPhones = false
+        })
+
+        binding.editPairPhone.addTextChangedListener(SimpleTextWatcher { value ->
+            if (syncingPhones) return@SimpleTextWatcher
+            syncingPhones = true
+            prefs.edit { putString(PREF_SAVED_SELF_PHONE, value) }
+            if (binding.editSelfPhone.text?.toString() != value) {
+                binding.editSelfPhone.setText(value)
+            }
+            syncingPhones = false
         })
 
         binding.btnOpenWaMe.setOnClickListener {
@@ -268,7 +393,10 @@ class StickerBotActivity : BaseActivity() {
             Toast.makeText(this, R.string.copied_to_clipboard, Toast.LENGTH_SHORT).show()
         }
 
-        val filter = IntentFilter(StickerBotConsole.ACTION_BOT_LOG)
+        val filter = IntentFilter().apply {
+            addAction(StickerBotConsole.ACTION_BOT_LOG)
+            addAction(SoundStickerBotService.ACTION_ENGINE_STATE_CHANGED)
+        }
         ContextCompat.registerReceiver(
             this,
             xposedLogReceiver,
@@ -277,7 +405,7 @@ class StickerBotActivity : BaseActivity() {
         )
 
         if (StickerBotConsole.getAll().isEmpty()) {
-            StickerBotConsole.append("WA-NI-ULTRA Bot 100% nativo pronto — comandos: /fig, /figsom e /limites (sem pareamento!).")
+            StickerBotConsole.append("WA-NI-ULTRA Bot Sob Demanda pronto — comandos: /fig (/s), /figsom (/ss) e /limites.")
         }
         StickerBotConsole.addListener(logListener)
         renderLogs(StickerBotConsole.getAll())
@@ -285,19 +413,110 @@ class StickerBotActivity : BaseActivity() {
 
     override fun onResume() {
         super.onResume()
+        syncSoundSwitchFromPrefs()
+        startStatusPoller()
+    }
+
+    override fun onPause() {
+        statusPollerJob?.cancel()
+        statusPollerJob = null
+        super.onPause()
+    }
+
+    private fun syncSoundSwitchFromPrefs() {
         val prefs = PreferenceManager.getDefaultSharedPreferences(this)
         val enabled = prefs.getBoolean(StickerBotFeature.PREF_SOUND_ENGINE_ENABLED, true)
         if (binding.switchSoundEngineEnabled.isChecked != enabled) {
             binding.switchSoundEngineEnabled.isChecked = enabled
         }
-        updateSoundStatusLabel(enabled)
     }
 
-    private fun updateSoundStatusLabel(enabled: Boolean) {
-        binding.tvSoundEngineStatus.setText(
-            if (enabled) R.string.sound_engine_status_native_on
-            else R.string.sound_engine_status_off
-        )
+    private fun renderHibernatingPairedState(phone: String) {
+        binding.tvSoundEngineStatus.text = getString(R.string.sound_engine_status_hibernating, phone)
+        binding.cardPairingCodeBox.visibility = View.GONE
+        binding.tilPairPhone.visibility = View.GONE
+        binding.btnGeneratePairCode.visibility = View.GONE
+        binding.tvSoundPairDesc.visibility = View.GONE
+        binding.btnLogoutSoundEngine.visibility = View.VISIBLE
+    }
+
+    private fun renderConnectedActiveState(phone: String) {
+        binding.tvSoundEngineStatus.text = getString(R.string.sound_engine_status_connected, phone)
+        binding.cardPairingCodeBox.visibility = View.GONE
+        binding.tilPairPhone.visibility = View.GONE
+        binding.btnGeneratePairCode.visibility = View.GONE
+        binding.tvSoundPairDesc.visibility = View.GONE
+        binding.btnLogoutSoundEngine.visibility = View.VISIBLE
+    }
+
+    private fun renderUnpairedWaitingState(pairingCode: String) {
+        binding.tvSoundEngineStatus.setText(R.string.sound_engine_status_waiting)
+        binding.tilPairPhone.visibility = View.VISIBLE
+        binding.btnGeneratePairCode.visibility = View.VISIBLE
+        binding.tvSoundPairDesc.visibility = View.VISIBLE
+        binding.btnLogoutSoundEngine.visibility = View.GONE
+        if (pairingCode.isNotBlank()) {
+            binding.tvPairingCodeValue.text = pairingCode
+            binding.cardPairingCodeBox.visibility = View.VISIBLE
+        } else {
+            binding.cardPairingCodeBox.visibility = View.GONE
+        }
+    }
+
+    private fun startStatusPoller() {
+        statusPollerJob?.cancel()
+        statusPollerJob = lifecycleScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                val st = SoundBotClient.getStatus(1000, keepAwake = false)
+                val (hasSavedDisk, diskPhone) = if (st == null) {
+                    SoundBotClient.readSavedSessionFromDisk(this@StickerBotActivity)
+                } else {
+                    Pair(false, "")
+                }
+
+                withContext(Dispatchers.Main) {
+                    if (st == null) {
+                        if (hasSavedDisk) {
+                            renderHibernatingPairedState(diskPhone)
+                        } else {
+                            renderUnpairedWaitingState("")
+                        }
+                    } else {
+                        for (line in st.logs) {
+                            if (seenDaemonLogs.add(line)) {
+                                StickerBotConsole.appendRaw(line)
+                            }
+                        }
+                        when (st.state) {
+                            "connected" -> renderConnectedActiveState(st.userPhone)
+                            "hibernating" -> {
+                                if (st.userPhone.isNotBlank()) {
+                                    renderHibernatingPairedState(st.userPhone)
+                                } else {
+                                    renderUnpairedWaitingState("")
+                                }
+                            }
+                            "connecting" -> {
+                                binding.tvSoundEngineStatus.setText(R.string.sound_engine_status_connecting)
+                                binding.btnLogoutSoundEngine.visibility = View.VISIBLE
+                            }
+                            else -> renderUnpairedWaitingState(st.pairingCode)
+                        }
+                    }
+                }
+                delay(2000L)
+            }
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
     }
 
     private fun copyTextToClipboard(label: String, text: String) {
@@ -335,6 +554,7 @@ class StickerBotActivity : BaseActivity() {
         val pack = binding.editPackName.text?.toString().orEmpty().ifBlank { "WA-NI-ULTRA" }
         val author = binding.editAuthorName.text?.toString().orEmpty().ifBlank { "@NickC137" }
 
+        SoundStickerBotService.start(this)
         binding.btnPickMediaCreate.isEnabled = false
         lifecycleScope.launch(Dispatchers.IO) {
             var tempInput: File? = null
@@ -343,6 +563,11 @@ class StickerBotActivity : BaseActivity() {
                 val mime = contentResolver.getType(uri).orEmpty().lowercase(Locale.ROOT)
                 val isGif = mime == "image/gif"
                 val isVideo = mime.startsWith("video/") || isGif
+
+                if (withSound && (!isVideo || isGif)) {
+                    throw IllegalStateException("Figurinhas com som são exclusivas para vídeos com áudio! Desmarque a opção de áudio para imagens ou GIFs.")
+                }
+
                 val ext = when {
                     isGif -> "gif"
                     isVideo -> "mp4"
@@ -404,8 +629,7 @@ class StickerBotActivity : BaseActivity() {
                         )
                         StickerBotConsole.append("Áudio Opus gerado: ${sharedOpus.length() / 1024} KB (EXIF 🔊 + SHA-256 gravado)")
                     } else {
-                        StickerBotConsole.append("Vídeo sem áudio; enviando figurinha animada.")
-                        opusOut = null
+                        throw IllegalStateException("Este vídeo não possui áudio! Desmarque a opção de áudio para enviar sem som.")
                     }
                 }
 
@@ -415,9 +639,49 @@ class StickerBotActivity : BaseActivity() {
                 val targetPhone = withContext(Dispatchers.Main) {
                     binding.editSelfPhone.text?.toString().orEmpty()
                 }
+                val digits = targetPhone.filter { it.isDigit() }
 
-                withContext(Dispatchers.Main) {
-                    sendToWhatsAppInBackground(outWebp, opusOut, targetPhone)
+                for (w in 1..20) {
+                    val st = SoundBotClient.getStatus(700, keepAwake = true)
+                    if (st != null && st.state == "connected") break
+                    delay(450L)
+                }
+
+                val sendRes = if (opusOut != null && opusOut.exists()) {
+                    SoundBotClient.sendSoundSticker(
+                        chatJid = digits,
+                        isSelfChat = digits.length < 10,
+                        keyId = null,
+                        webpBytes = finalWebpBytes,
+                        opusBytes = opusOut.readBytes(),
+                        durationMs = encoded.durationMs.coerceAtLeast(1000L),
+                        isAnimated = encoded.isAnimated,
+                        packName = pack,
+                        author = author
+                    )
+                } else {
+                    SoundBotClient.sendPlainSticker(
+                        chatJid = digits,
+                        isSelfChat = digits.length < 10,
+                        keyId = null,
+                        webpBytes = finalWebpBytes,
+                        isAnimated = encoded.isAnimated,
+                        packName = pack,
+                        author = author
+                    )
+                }
+
+                if (sendRes.ok) {
+                    StickerBotConsole.append("Figurinha entregue no WhatsApp! (Motor hibernará em 90s sem uso)")
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(
+                            this@StickerBotActivity,
+                            "Figurinha enviada para o WhatsApp!",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                } else {
+                    throw IllegalStateException(sendRes.error)
                 }
             } catch (e: Throwable) {
                 StickerBotConsole.append("Erro: ${e.message}")
@@ -433,26 +697,6 @@ class StickerBotActivity : BaseActivity() {
         }
     }
 
-    private fun sendToWhatsAppInBackground(webpFile: File, opusFile: File?, targetPhone: String) {
-        val intent = Intent(StickerBotFeature.ACTION_STUDIO_SEND_STICKER).apply {
-            putExtra(StickerBotFeature.EXTRA_WEBP_PATH, webpFile.absolutePath)
-            if (opusFile != null && opusFile.exists()) {
-                putExtra(StickerBotFeature.EXTRA_OPUS_PATH, opusFile.absolutePath)
-            }
-            putExtra(StickerBotFeature.EXTRA_TARGET_PHONE, targetPhone)
-        }
-        sendBroadcast(intent)
-        StickerBotConsole.append(
-            "Enviado nativamente via Xposed para o WhatsApp${if (opusFile != null) " (Figurinha com Som 🔊)" else ""}!"
-        )
-        Toast.makeText(
-            this,
-            if (opusFile != null) "Figurinha com Som 🔊 enviada para o WhatsApp!"
-            else "Figurinha enviada para a conversa no WhatsApp!",
-            Toast.LENGTH_LONG
-        ).show()
-    }
-
     private fun updateMaxAgeButtonLabel(minutes: Int) {
         binding.btnMaxCaptureAge.text = getString(R.string.sticker_bot_max_age_fmt, minutes)
     }
@@ -462,6 +706,7 @@ class StickerBotActivity : BaseActivity() {
     }
 
     override fun onDestroy() {
+        statusPollerJob?.cancel()
         StickerBotConsole.removeListener(logListener)
         runCatching { unregisterReceiver(xposedLogReceiver) }
         super.onDestroy()

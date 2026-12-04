@@ -172,7 +172,7 @@
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
-            <!-- Native Xposed Sound-Sticker Engine Card (100% Native, Zero Pairing) -->
+            <!-- On-Demand Baileys Connection Card (8-Digit Pairing + Auto-Hibernate) -->
             <com.google.android.material.card.MaterialCardView
                 style="@style/CardInfoStyle"
                 android:layout_width="match_parent"
@@ -212,9 +212,97 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="@dimen/spacing_small"
-                        android:text="@string/sound_engine_status_native_on"
+                        android:text="@string/sound_engine_status_waiting"
                         android:textAppearance="?textAppearanceBodyMedium"
                         android:textStyle="bold" />
+
+                    <LinearLayout
+                        android:id="@+id/layoutSoundPairingControls"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="@dimen/spacing_small"
+                        android:orientation="vertical">
+
+                        <com.google.android.material.textview.MaterialTextView
+                            android:id="@+id/tvSoundPairDesc"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="@string/sound_engine_pair_desc"
+                            android:textAppearance="?textAppearanceBodySmall"
+                            android:textColor="?colorOnSurfaceVariant" />
+
+                        <com.google.android.material.textfield.TextInputLayout
+                            android:id="@+id/tilPairPhone"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="@dimen/spacing_small"
+                            android:hint="@string/sticker_bot_phone_hint">
+
+                            <com.google.android.material.textfield.TextInputEditText
+                                android:id="@+id/editPairPhone"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:inputType="phone"
+                                android:singleLine="true" />
+                        </com.google.android.material.textfield.TextInputLayout>
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnGeneratePairCode"
+                            style="@style/ModernButton"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="@dimen/spacing_small"
+                            android:text="@string/sound_engine_btn_pair" />
+
+                        <LinearLayout
+                            android:id="@+id/cardPairingCodeBox"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="@dimen/spacing_small"
+                            android:background="#16202A"
+                            android:gravity="center"
+                            android:orientation="vertical"
+                            android:padding="@dimen/spacing_medium"
+                            android:visibility="gone">
+
+                            <com.google.android.material.textview.MaterialTextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/sound_engine_code_label"
+                                android:textAppearance="?textAppearanceBodySmall"
+                                android:textColor="#CBD5E1" />
+
+                            <com.google.android.material.textview.MaterialTextView
+                                android:id="@+id/tvPairingCodeValue"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="6dp"
+                                android:fontFamily="monospace"
+                                android:letterSpacing="0.14"
+                                android:textColor="#4ADE80"
+                                android:textSize="26sp"
+                                android:textStyle="bold" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnCopyPairCode"
+                                style="@style/Widget.Material3.Button.TextButton"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="4dp"
+                                android:text="@string/sound_engine_btn_copy_code"
+                                android:textColor="#A7F3D0" />
+                        </LinearLayout>
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnLogoutSoundEngine"
+                            style="@style/ModernButton.Outlined"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="@dimen/spacing_small"
+                            android:text="@string/sound_engine_btn_logout"
+                            android:visibility="gone" />
+
+                    </LinearLayout>
 
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>

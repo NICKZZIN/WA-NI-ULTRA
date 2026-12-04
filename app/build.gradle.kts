@@ -40,8 +40,8 @@ android {
         minSdk = 28
         //noinspection OldTargetApi
         targetSdk = 34
-        versionCode = 183
-        versionName = "1.8.3 ($gitHash)"
+        versionCode = 184
+        versionName = "1.8.4 ($gitHash)"
         multiDexEnabled = true
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -81,6 +81,10 @@ android {
 
         jniLibs {
             useLegacyPackaging = false
+            keepDebugSymbols += listOf(
+                "**/libnode_bot.so",
+                "**/libbot_*.so"
+            )
         }
     }
 

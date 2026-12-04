@@ -49,3 +49,16 @@ target_link_libraries(
     opusenc
     log
 )
+
+# JNI Bridge for On-Demand Embedded Baileys Engine (:soundbot process)
+add_library(
+    node_bridge
+    SHARED
+    NodeBridge.cpp
+)
+
+target_link_libraries(
+    node_bridge
+    dl
+    log
+)
