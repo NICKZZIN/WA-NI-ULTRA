@@ -56,7 +56,7 @@ const FIELD_SOUND_WRAPPER = 134;
 const FIELD_FUTURE_PROOF_MESSAGE = 1;
 const SIDECAR_CHUNK = 64 * 1024;
 const FALLBACK_WA_VERSION = [2, 3000, 1035194821];
-const IDLE_HIBERNATE_MS = Number(process.env.BOT_IDLE_MS || 90_000);
+const IDLE_HIBERNATE_MS = Number(process.env.BOT_IDLE_MS || 120_000);
 const AUTO_EXIT_ON_IDLE = process.env.AUTO_EXIT_ON_IDLE === '1';
 
 export const SOUND_STICKER_BYTES = Symbol.for('wa-ni-ultra.sound-sticker.wrapper');
@@ -246,6 +246,20 @@ export async function sendPlainSticker(socket, jid, input) {
     packName: input.packName,
     author: input.author,
   });
+
+  if (typeof socket.sendMessage === 'function') {
+    const sent = await socket.sendMessage(
+      jid,
+      {
+        sticker: taggedSticker,
+        isAnimated,
+        width: info.width || 512,
+        height: info.height || 512,
+      },
+      input.quoted ? { quoted: input.quoted } : {}
+    );
+    return sent?.key?.id || '';
+  }
 
   const options = { upload: socket.waUploadToServer, mediaUploadTimeoutMs: 60_000 };
   const visual = await prepareWAMessageMedia(
@@ -976,6 +990,7 @@ export function startDaemonServer(port = PORT) {
           const stickerBuf = Buffer.from(body.webpBase64, 'base64');
           const cachedMsg = body.keyId ? recentMessages.get(body.keyId) : undefined;
           const targetJid = cachedMsg?.key?.remoteJid || normalizeTargetJid(body.chatJid, Boolean(body.isSelfChat));
+          const safeQuoted = cachedMsg?.message && cachedMsg.key?.remoteJid === targetJid ? cachedMsg : undefined;
 
           botLog(`Enviando Figurinha (${Math.round(stickerBuf.length / 1024)}KB WebP) para ${targetJid}...`);
           const msgId = await retryWithReconnect(async () =>
@@ -984,7 +999,7 @@ export function startDaemonServer(port = PORT) {
               isAnimated: body.isAnimated,
               packName: body.packName || 'WA-NI-ULTRA',
               author: body.author || '@NickC137',
-              quoted: cachedMsg,
+              quoted: safeQuoted,
             })
           );
           touchActivity();
@@ -1008,6 +1023,7 @@ export function startDaemonServer(port = PORT) {
           const audioBuf = Buffer.from(body.opusBase64, 'base64');
           const cachedMsg = body.keyId ? recentMessages.get(body.keyId) : undefined;
           const targetJid = cachedMsg?.key?.remoteJid || normalizeTargetJid(body.chatJid, Boolean(body.isSelfChat));
+          const safeQuoted = cachedMsg?.message && cachedMsg.key?.remoteJid === targetJid ? cachedMsg : undefined;
 
           botLog(`Enviando Figurinha com Som 🔊 (${Math.round(stickerBuf.length / 1024)}KB WebP + ${Math.round(audioBuf.length / 1024)}KB Opus) para ${targetJid}...`);
           const msgId = await retryWithReconnect(async () =>
@@ -1018,7 +1034,7 @@ export function startDaemonServer(port = PORT) {
               isAnimated: body.isAnimated,
               packName: body.packName || 'WA-NI-ULTRA',
               author: body.author || '@NickC137',
-              quoted: cachedMsg,
+              quoted: safeQuoted,
             })
           );
           touchActivity();

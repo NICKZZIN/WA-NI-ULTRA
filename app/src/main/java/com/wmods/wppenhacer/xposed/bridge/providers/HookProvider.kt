@@ -5,11 +5,13 @@ import android.content.ContentValues
 import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
+import com.wmods.wppenhacer.service.SoundStickerBotService
+import com.wmods.wppenhacer.utils.SoundBotClient
 import com.wmods.wppenhacer.xposed.bridge.service.HookBinder
 
 class HookProvider : ContentProvider() {
     override fun onCreate(): Boolean {
-        return false
+        return true
     }
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
@@ -17,6 +19,19 @@ class HookProvider : ContentProvider() {
             val result = Bundle()
             result.putBinder("binder", HookBinder)
             return result
+        }
+        if (method == "wakeSoundBot") {
+            val ctx = context ?: return null
+            val (hasSaved, savedPhone) = SoundBotClient.readSavedSessionFromDisk(ctx)
+            val shouldStart = hasSaved || arg == "force"
+            if (shouldStart) {
+                SoundStickerBotService.start(ctx)
+            }
+            return Bundle().apply {
+                putBoolean("hasSavedSession", hasSaved)
+                putString("savedPhone", savedPhone)
+                putBoolean("started", shouldStart)
+            }
         }
         return null
     }

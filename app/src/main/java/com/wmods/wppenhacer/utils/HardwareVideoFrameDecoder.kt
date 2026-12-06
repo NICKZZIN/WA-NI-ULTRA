@@ -247,6 +247,8 @@ object HardwareVideoFrameDecoder {
 
         private var textureId = 0
         private var program = 0
+        private var vertexShader = 0
+        private var fragmentShader = 0
         private var uSTMatrixHandle = 0
         private var aPositionHandle = 0
         private var aTexCoordHandle = 0
@@ -355,11 +357,11 @@ object HardwareVideoFrameDecoder {
                 }
             """.trimIndent()
 
-            val vs = compileShader(GLES20.GL_VERTEX_SHADER, vertexShaderSrc)
-            val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentShaderSrc)
+            vertexShader = compileShader(GLES20.GL_VERTEX_SHADER, vertexShaderSrc)
+            fragmentShader = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentShaderSrc)
             program = GLES20.glCreateProgram()
-            GLES20.glAttachShader(program, vs)
-            GLES20.glAttachShader(program, fs)
+            GLES20.glAttachShader(program, vertexShader)
+            GLES20.glAttachShader(program, fragmentShader)
             GLES20.glLinkProgram(program)
 
             aPositionHandle = GLES20.glGetAttribLocation(program, "aPosition")
@@ -416,12 +418,18 @@ object HardwareVideoFrameDecoder {
                 }
                 frameAvailable = false
             }
+            if (EGL14.eglGetCurrentContext() != eglContext) {
+                makeCurrent()
+            }
             surfaceTexture.updateTexImage()
             surfaceTexture.getTransformMatrix(stMatrix)
             return true
         }
 
         fun drawAndReadBitmap(): Bitmap {
+            if (EGL14.eglGetCurrentContext() != eglContext) {
+                makeCurrent()
+            }
             GLES20.glViewport(0, 0, width, height)
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
@@ -451,8 +459,31 @@ object HardwareVideoFrameDecoder {
         }
 
         fun release() {
+            runCatching { surface.release() }
+            runCatching { surfaceTexture.setOnFrameAvailableListener(null) }
+            runCatching { surfaceTexture.release() }
             runCatching {
                 if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                    if (eglContext != EGL14.EGL_NO_CONTEXT && eglSurface != EGL14.EGL_NO_SURFACE) {
+                        if (EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+                            if (textureId != 0) {
+                                GLES20.glDeleteTextures(1, intArrayOf(textureId), 0)
+                                textureId = 0
+                            }
+                            if (program != 0) {
+                                GLES20.glDeleteProgram(program)
+                                program = 0
+                            }
+                            if (vertexShader != 0) {
+                                GLES20.glDeleteShader(vertexShader)
+                                vertexShader = 0
+                            }
+                            if (fragmentShader != 0) {
+                                GLES20.glDeleteShader(fragmentShader)
+                                fragmentShader = 0
+                            }
+                        }
+                    }
                     EGL14.eglMakeCurrent(
                         eglDisplay,
                         EGL14.EGL_NO_SURFACE,
@@ -461,14 +492,15 @@ object HardwareVideoFrameDecoder {
                     )
                     if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
                     if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
-                    EGL14.eglTerminate(eglDisplay)
+                    // IMPORTANT: NEVER call EGL14.eglTerminate(eglDisplay) on EGL_DEFAULT_DISPLAY!
+                    // EGL_DEFAULT_DISPLAY is process-global and shared with Android's RenderThread (hwui) inside WhatsApp;
+                    // terminating it kills RenderThread with EGL_BAD_DISPLAY and restarts WhatsApp!
+                    EGL14.eglReleaseThread()
                 }
             }
             eglDisplay = EGL14.EGL_NO_DISPLAY
             eglContext = EGL14.EGL_NO_CONTEXT
             eglSurface = EGL14.EGL_NO_SURFACE
-            runCatching { surface.release() }
-            runCatching { surfaceTexture.release() }
             runCatching { callbackThread.quitSafely() }
         }
     }

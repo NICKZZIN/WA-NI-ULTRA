@@ -108,7 +108,7 @@ Java_com_wmods_wppenhacer_service_NodeBridge_nativeStartNode(
     }
     setenv("BOT_PORT", "39871", 1);
     setenv("AUTO_EXIT_ON_IDLE", "1", 1);
-    setenv("BOT_IDLE_MS", "90000", 1);
+    setenv("BOT_IDLE_MS", "120000", 1);
 
     // Redirect stdout/stderr into Android logcat + log file
     int pipeFds[2];

@@ -45,7 +45,7 @@ object WebpStickerEncoder {
     const val MAX_SOUND_STILL_DURATION_MS = 10_000L
     const val MAX_SOUND_LONG_ANIM_DURATION_MS = 15_000L
     const val MAX_SOUND_LONG_STILL_DURATION_MS = 20_000L
-    private const val MAX_EXTRACTED_FRAMES = 165
+    private const val MAX_EXTRACTED_FRAMES = 135
 
     private data class AnimEncodingStep(
         val maxFps: Int,

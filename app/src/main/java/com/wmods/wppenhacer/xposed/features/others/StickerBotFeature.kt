@@ -174,8 +174,6 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
 
     override fun doHook() {
         loadCompletedKeysFromDisk()
-        SoundStickerEngine.liveDbProvider = { liveMsgStoreDb }
-        SoundStickerEngine.installHooks(this, classLoader)
         resolveInternalSenders()
         hookContentResolverForBotFiles()
         hookDatabaseMessageCommands()
@@ -310,26 +308,10 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             if (sClass != null) {
                 stickerFieldMap = runCatching { Unobfuscator.getAllMapFields(sClass) }.getOrNull().orEmpty()
             }
-            val sMethods = Unobfuscator.loadStickerSenderMethods(classLoader).toList()
-            if (sMethods.isNotEmpty()) {
-                val hookedClasses = HashSet<Class<*>>()
-                for (sm in sMethods) {
-                    sm.isAccessible = true
-                    if (!Modifier.isStatic(sm.modifiers) && hookedClasses.add(sm.declaringClass)) {
-                        val declClass = sm.declaringClass
-                        runCatching {
-                            declClass.resolve().constructor {}.hookAll {
-                                after {
-                                    val inst = instance
-                                    if (inst != null) {
-                                        stickerSenderInstances[declClass] = inst
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                stickerSenderMethods = sMethods
+            val sMethod = Unobfuscator.loadStickerSenderMethod(classLoader)
+            if (sMethod != null) {
+                sMethod.isAccessible = true
+                stickerSenderMethods = listOf(sMethod)
             }
         }.onFailure { logDebug("resolveInternalSenders: stickerSender", it) }
     }
@@ -1181,7 +1163,10 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
 
     private fun sendSafeReaction(targetFm: FMessageWpp?, emoji: String) {
         if (targetFm == null) return
+        val msgId = runCatching { targetFm.key.messageID }.getOrNull()
+        if (msgId.isNullOrBlank()) return
         val msgObj = runCatching { targetFm.getObject() }.getOrNull() ?: return
+        if (!runCatching { FMessageWpp.TYPE.isInstance(msgObj) }.getOrDefault(false)) return
         mainHandler.post {
             runCatching {
                 WppCore.sendReaction(emoji, msgObj)
@@ -1535,27 +1520,58 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
      * - If `separateAudioMode` (`/figsom separado`) is requested or protobuf wrapping falls back on
      *   a remote chat, dispatches the synchronized 48 kHz Opus voice note right below the sticker.
      */
+    private fun requestWakeViaHookProvider(app: Context, force: Boolean = false): Pair<Boolean, Boolean> {
+        return runCatching {
+            val bundle = app.contentResolver.call(
+                Uri.parse("content://${BuildConfig.APPLICATION_ID}.hookprovider"),
+                "wakeSoundBot",
+                if (force) "force" else "paired_only",
+                null
+            )
+            if (bundle != null) {
+                val hasSaved = bundle.getBoolean("hasSavedSession", false)
+                val started = bundle.getBoolean("started", false)
+                Pair(hasSaved, started)
+            } else {
+                app.sendBroadcast(
+                    Intent(WAFReceiver.ACTION_WAKE_SOUNDBOT)
+                        .setPackage(BuildConfig.APPLICATION_ID)
+                        .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                )
+                Pair(true, true)
+            }
+        }.getOrElse {
+            runCatching {
+                app.sendBroadcast(
+                    Intent(WAFReceiver.ACTION_WAKE_SOUNDBOT)
+                        .setPackage(BuildConfig.APPLICATION_ID)
+                        .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                )
+            }
+            Pair(false, false)
+        }
+    }
+
     private fun wakeBotEngineInBackground(app: Context) {
         Thread({
             runCatching {
                 if (SoundBotClient.getStatus(350) == null) {
-                    app.sendBroadcast(
-                        Intent(WAFReceiver.ACTION_WAKE_SOUNDBOT).setPackage(BuildConfig.APPLICATION_ID)
-                    )
+                    requestWakeViaHookProvider(app, force = false)
                 }
             }
         }, "WaeBotWake").apply { isDaemon = true }.start()
     }
 
-    private fun ensureBotEngineAwake(app: Context): SoundBotClient.StatusResult? {
-        var st = SoundBotClient.getStatus(900)
+    private fun ensureBotEngineAwake(app: Context): Pair<Boolean, SoundBotClient.StatusResult?> {
+        var st = SoundBotClient.getStatus(800)
+        var hasSaved = st != null && st.state != "waiting_pair" && st.state != "logged_out"
         if (st == null) {
-            StickerBotConsole.emitFromXposed(app, "Acordando motor sob demanda (hiberna sozinho após o envio)...")
-            runCatching {
-                app.sendBroadcast(
-                    Intent(WAFReceiver.ACTION_WAKE_SOUNDBOT).setPackage(BuildConfig.APPLICATION_ID)
-                )
+            val (savedOnDisk, started) = requestWakeViaHookProvider(app, force = false)
+            hasSaved = savedOnDisk
+            if (!savedOnDisk && !started) {
+                return Pair(false, null)
             }
+            StickerBotConsole.emitFromXposed(app, "Acordando motor sob demanda (hiberna sozinho após o envio)...")
             for (waitStep in 1..24) {
                 Thread.sleep(450L)
                 st = SoundBotClient.getStatus(800)
@@ -1564,13 +1580,14 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         }
         if (st != null && (st.state == "connecting" || st.state == "hibernating" || st.state == "starting")) {
             SoundBotClient.pokeNetwork()
-            for (waitStep in 1..18) {
+            for (waitStep in 1..20) {
                 Thread.sleep(450L)
                 st = SoundBotClient.getStatus(800)
                 if (st?.state == "connected" || st?.state == "waiting_pair" || st?.state == "logged_out") break
             }
         }
-        return st
+        if (st?.state == "connected") hasSaved = true
+        return Pair(hasSaved, st)
     }
 
     private fun deliverMediaToChat(
@@ -1602,10 +1619,16 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             SoundStickerEngine.saveLocalStickerSound(shaB64, opusBytes, plainHash)
         }
 
-        ensureBotEngineAwake(app)
+        val (hasPairedSession, st) = ensureBotEngineAwake(app)
 
-        // Path A: /figsom | /ss — Exclusive Video with Embedded Sound 🔊
+        // Path A: /figsom | /ss — Exclusive Video with Embedded Sound 🔊 (via Web/Baileys engine)
         if (hasAudio && opusBytes != null) {
+            if (!hasPairedSession && (st == null || st.state == "waiting_pair" || st.state == "logged_out")) {
+                val pairMsg = "🔊 Conecte uma única vez no WA-NI-ULTRA › Painel do Bot (código de 8 dígitos) para enviar figurinhas com som!"
+                StickerBotConsole.emitFromXposed(app, pairMsg)
+                Utils.showToast(pairMsg, Toast.LENGTH_LONG)
+                return false
+            }
             StickerBotConsole.emitFromXposed(app, "Enviando Figurinha com Som 🔊 pelo motor sob demanda...")
             val sendRes = SoundBotClient.sendSoundSticker(
                 chatJid = chatRawJid,
@@ -1621,7 +1644,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             if (sendRes.ok) {
                 StickerBotConsole.emitFromXposed(
                     app,
-                    "Figurinha com Som 🔊 entregue no WhatsApp! (Motor voltará a hibernar em 90s sem uso)"
+                    "Figurinha com Som 🔊 entregue no WhatsApp! (Motor voltará a hibernar após 2 min sem uso)"
                 )
                 return true
             } else {
@@ -1632,27 +1655,50 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         }
 
         // Path B: /fig | /s — Static Image, Silent Video, GIF, or Album item (without sound)
-        StickerBotConsole.emitFromXposed(app, "Enviando Figurinha (${if (isAnimated) "animada" else "estática"}) pelo motor sob demanda...")
-        val plainRes = SoundBotClient.sendPlainSticker(
-            chatJid = chatRawJid,
-            isSelfChat = isSelfChat,
-            keyId = commandKeyId,
-            webpBytes = webpBytes,
-            isAnimated = isAnimated,
-            packName = getPackName(),
-            author = getAuthorName()
-        )
-        if (plainRes.ok) {
-            StickerBotConsole.emitFromXposed(
-                app,
-                "Figurinha enviada no WhatsApp! (Motor voltará a hibernar em 90s sem uso)"
+        if (hasPairedSession || st?.state == "connected") {
+            StickerBotConsole.emitFromXposed(app, "Enviando Figurinha (${if (isAnimated) "animada" else "estática"}) pelo motor sob demanda...")
+            val plainRes = SoundBotClient.sendPlainSticker(
+                chatJid = chatRawJid,
+                isSelfChat = isSelfChat,
+                keyId = commandKeyId,
+                webpBytes = webpBytes,
+                isAnimated = isAnimated,
+                packName = getPackName(),
+                author = getAuthorName()
             )
-            return true
-        } else {
-            StickerBotConsole.emitFromXposed(app, "Erro no envio (/fig | /s): ${plainRes.error}")
-            Utils.showToast(plainRes.error, Toast.LENGTH_LONG)
-            return false
+            if (plainRes.ok) {
+                StickerBotConsole.emitFromXposed(
+                    app,
+                    "Figurinha enviada no WhatsApp! (Motor voltará a hibernar após 2 min sem uso)"
+                )
+                return true
+            }
         }
+
+        // Fallback when Web/Baileys has not been paired yet: try native Xposed sender
+        val targetJid = WppCore.createUserJid(chatRawJid)
+        if (targetJid != null) {
+            val activeDb = db ?: liveMsgStoreDb
+            val effectiveChatRowId = if (chatRowId > 0L) chatRowId else resolveChatRowIdByJid(activeDb, chatRawJid)
+            val (nativeSent, _) = sendStickerBubble(
+                targetJid = targetJid,
+                stickerFile = stickerFile,
+                webpBytes = webpBytes,
+                plainHash = plainHash,
+                isAnimated = isAnimated,
+                activeDb = activeDb,
+                effectiveChatRowId = effectiveChatRowId
+            )
+            if (nativeSent) {
+                StickerBotConsole.emitFromXposed(app, "Figurinha enviada nativamente no WhatsApp!")
+                return true
+            }
+        }
+
+        val fallbackErr = "Conecte o bot no WA-NI-ULTRA › Painel do Bot (código de 8 dígitos) para envio 100% estável."
+        StickerBotConsole.emitFromXposed(app, fallbackErr)
+        Utils.showToast(fallbackErr, Toast.LENGTH_LONG)
+        return false
     }
 
     private fun sendStickerBubble(

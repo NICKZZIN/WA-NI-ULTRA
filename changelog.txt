@@ -1,8 +1,7 @@
-[WA-NI-ULTRA 1.8.4]
+[WA-NI-ULTRA 1.8.5]
 
-[NEW & IMPROVED]
-* On-Demand Hibernating Baileys Engine (0% Idle Battery): Xposed listens to chat commands at 0% battery and wakes the embedded Baileys engine ONLY when `/fig`, `/s`, `/figsom`, `/ss`, or media hold-buttons are used — automatically flushing Signal keys and hibernating 90s after sending (`0 MB` RAM & `0%` battery when idle)
-* Indestructible Multi-Mirror Connection (Reboot, App-Update & Wi-Fi Drop Proof): triple-mirrored `creds` + `makeCacheableSignalKeyStore` (`sessao`, `sessao_mirror`, `Documents` & `Download` backups), persisted `wa_version.json` for offline boot safety, `ConnectivityManager.NetworkCallback` instant Wi-Fi <-> 4G recovery, and `440 connectionReplaced` auto-reconnect
-* Unified Plain & Sound Sticker Delivery + `/s` and `/ss` Shortcuts:
-  - `/fig` & `/s` -> sends static photos, silent videos, GIFs, and Media Albums via official Baileys `/send-sticker`
-  - `/figsom` & `/ss` -> exclusively for videos with embedded sound (`134->1->26->26` + `streamingSidecar`)
+[FIXED & IMPROVED]
+* Fixed WhatsApp Restart/Crash When Creating Stickers:
+  - Removed `EGL14.eglTerminate(eglDisplay)` on process-shared `EGL_DEFAULT_DISPLAY` in `HardwareVideoFrameDecoder.kt` (which killed WhatsApp's `RenderThread` with `EGL_BAD_DISPLAY`)
+  - Removed leftover Xposed sticker UI view injection & global protobuf hooks in `SoundStickerEngine.kt` so WhatsApp's native Sound Sticker bubble (`🔊`) renders 100% untouched
+* Hardened Android 14/15/16 On-Demand Wake (`HookProvider` + `ServiceCompat.startForeground`) and official Baileys `sendMessage` + `134->1->26->26` Sound Sticker delivery with `/fig`, `/s`, `/figsom`, and `/ss`

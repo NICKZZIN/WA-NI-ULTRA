@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -19,6 +20,7 @@ import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.wmods.wppenhacer.R
 import com.wmods.wppenhacer.activities.StickerBotActivity
@@ -54,10 +56,19 @@ class SoundStickerBotService : Service() {
         }
 
         ensureNotificationChannel()
-        startForeground(
-            NOTIFICATION_ID,
-            buildNotification("Motor sob demanda ativo (hiberna sozinho após o envio)")
-        )
+        runCatching {
+            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildNotification("Motor sob demanda ativo (hiberna sozinho após o envio)"),
+                fgsType
+            )
+        }
         schedulePeriodicSessionKeepAlive(this)
 
         if (!nodeStarted) {
@@ -100,7 +111,7 @@ class SoundStickerBotService : Service() {
                 return
             }
 
-            updateNotification("Conectado sob demanda · hiberna em 90s sem uso")
+            updateNotification("Conectado sob demanda · hiberna em 2 min sem uso")
             sendBroadcast(Intent(ACTION_ENGINE_STATE_CHANGED))
 
             val args = arrayOf(
@@ -310,11 +321,13 @@ class SoundStickerBotService : Service() {
 
         @JvmStatic
         fun start(context: Context) {
+            val intent = Intent(context, SoundStickerBotService::class.java).apply {
+                action = ACTION_START
+            }
             runCatching {
-                val intent = Intent(context, SoundStickerBotService::class.java).apply {
-                    action = ACTION_START
-                }
                 ContextCompat.startForegroundService(context, intent)
+            }.onFailure {
+                runCatching { context.startService(intent) }
             }
         }
 
