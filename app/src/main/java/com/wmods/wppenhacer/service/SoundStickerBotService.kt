@@ -286,7 +286,7 @@ class SoundStickerBotService : Service() {
                 if (docDir.exists() && docDir.canWrite()) out.add(docDir)
             }
             runCatching {
-                val dlBase = MessageHistoryBackupManager.resolveDeviceDownloadsDirectory()
+                val dlBase = MessageHistoryBackupManager.resolveDefaultDownloadDirectory()
                 val dlDir = File(dlBase, "WA-NI-ULTRA/.soundbot_sessao").apply { mkdirs() }
                 if (dlDir.exists() && dlDir.canWrite() && out.none { it.absolutePath == dlDir.absolutePath }) {
                     out.add(dlDir)
