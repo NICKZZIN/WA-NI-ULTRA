@@ -197,7 +197,9 @@ Java_com_wmods_wppenhacer_utils_NativeWebpBridge_nativeEncodeStaticRgba(
     config.sns_strength = 75;
     config.filter_strength = 30;
     config.autofilter = 1;
-    config.alpha_compression = hasAlpha ? 1 : 0;
+    config.alpha_compression = 1;
+    config.alpha_filtering = 1;
+    config.alpha_quality = 100;
     config.use_sharp_yuv = (quality >= 72.0f) ? 1 : 0;
     if (!WebPValidateConfig(&config)) return nullptr;
 
@@ -257,7 +259,7 @@ Java_com_wmods_wppenhacer_utils_NativeWebpBridge_nativeAnimCreate(
     if (!WebPAnimEncoderOptionsInit(&animOpts)) return 0;
     animOpts.anim_params.loop_count = 0;
     animOpts.anim_params.bgcolor = 0x00000000;
-    animOpts.minimize_size = 0;
+    animOpts.minimize_size = (quality <= 8.0f) ? 1 : 0;
     animOpts.kmin = 9;
     animOpts.kmax = 17;
     animOpts.allow_mixed = 0;
@@ -280,7 +282,12 @@ Java_com_wmods_wppenhacer_utils_NativeWebpBridge_nativeAnimCreate(
     ctx->config.filter_strength = ctx->denoise ? 45 : 30;
     ctx->config.filter_sharpness = 0;
     ctx->config.autofilter = 1;
-    ctx->config.alpha_compression = ctx->hasAlpha ? 1 : 0;
+    // CRITICAL: WebPAnimEncoder turns unchanged inter-frame pixels into alpha=0 masks for ANMF delta
+    // blending even on opaque videos! Setting alpha_compression=0 writes 262 KB of raw uncompressed
+    // ALPH per frame (>5 MB!). Keeping alpha_compression=1 compresses delta masks via VP8L to ~200 bytes.
+    ctx->config.alpha_compression = 1;
+    ctx->config.alpha_filtering = 1;
+    ctx->config.alpha_quality = (quality >= 35.0f) ? 90 : 75;
     ctx->config.low_memory = 0;
 
     if (!WebPValidateConfig(&ctx->config)) {

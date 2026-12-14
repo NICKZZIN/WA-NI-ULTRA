@@ -506,7 +506,7 @@ class ContextMenuActionProvider(
         val collected = LinkedHashMap<String, FMessageWpp>()
         var cur: Any? = startView
         var hops = 0
-        while (cur is View && hops < 12) {
+        while (cur is View && hops < 10) {
             val clsName = cur.javaClass.name
             if (cur is AdapterView<*> ||
                 clsName.contains("RecyclerView") ||
@@ -516,35 +516,49 @@ class ContextMenuActionProvider(
                 break
             }
 
-            // 0. Check ConversationItemListener bound view map
-            runCatching {
-                ConversationItemListener.listItems[cur]?.message?.let { putFMessage(collected, it) }
-            }
-
-            // 1. Try standard getFMessage() / getFMessages() and any 0-arg methods returning FMessage or Collection<FMessage>
-            runCatching {
-                val obj = ReflectionUtils.callMethod(cur, "getFMessage")
-                extractFMessagesFromObject(obj, collected, 0)
-            }
+            // 1. Check multi-message ConversationRowAlbum getter FIRST (`getFMessages()`)
             runCatching {
                 val listObj = ReflectionUtils.callMethod(cur, "getFMessages")
                 extractFMessagesFromObject(listObj, collected, 0)
             }
-
-            // 2. Try View tag (either FMessage or MessageKey)
-            cur.tag?.let { tagObj ->
-                extractFMessagesFromObject(tagObj, collected, 0)
+            if (collected.size >= 4) {
+                break
             }
 
-            // 3. Inspect row fields up the full ConversationRowAlbum hierarchy (including 1-level helper holders)
-            extractFMessagesFromHolderFields(cur, collected, stopAtAndroidView = true, holderDepth = 0)
+            // 2. Check ConversationItemListener bound view map & single-row `getFMessage()`
+            val isBoundRow = ConversationItemListener.listItems.containsKey(cur)
+            runCatching {
+                ConversationItemListener.listItems[cur]?.message?.let { putFMessage(collected, it) }
+            }
+            runCatching {
+                val obj = ReflectionUtils.callMethod(cur, "getFMessage")
+                extractFMessagesFromObject(obj, collected, 0)
+            }
 
-            // 4. If obfuscated row view still didn't yield an album list, check 0-arg methods returning FMessage or Collection
-            if (collected.size <= 1) {
+            // 3. Check View tag ONLY if still empty
+            if (collected.isEmpty()) {
+                cur.tag?.let { tagObj ->
+                    extractFMessagesFromObject(tagObj, collected, 0)
+                }
+            }
+
+            // 4. Inspect direct row fields ONLY if still empty (never overwrite or expand a found single row with chat caches!)
+            if (collected.isEmpty()) {
+                extractFMessagesFromHolderFields(cur, collected, stopAtAndroidView = true, holderDepth = 0)
+            }
+            if (collected.isEmpty()) {
                 extractFMessagesFromZeroArgMethods(cur, collected)
             }
 
-            cur = cur.parent
+            // Stop climbing as soon as we reach the bound message row view or a direct child of ListView/RecyclerView
+            val parentView = cur.parent
+            val parentIsList = parentView is AdapterView<*> ||
+                (parentView != null && parentView.javaClass.name.contains("RecyclerView"))
+            if (collected.isNotEmpty() && (isBoundRow || parentIsList)) {
+                break
+            }
+
+            cur = parentView
             hops++
         }
         return collected.values.toList()
@@ -577,29 +591,14 @@ class ContextMenuActionProvider(
     }
 
     private fun extractSelectedFMessagesFromActivity(activity: Activity): List<FMessageWpp> {
+        // Only fall back to Activity fields inside MediaAlbumActivity / single-viewer activities,
+        // NEVER scanning ConversationDelegate caches in the main chat!
+        if (!activity.javaClass.name.contains("Album", ignoreCase = true)) {
+            return emptyList()
+        }
         val found = LinkedHashMap<String, FMessageWpp>()
         extractFMessagesFromHolderFields(activity, found, stopAtAndroidView = false)
-        if (found.isNotEmpty()) return found.values.toList()
-
-        // Also check 1 level of WhatsApp delegate objects on the Activity (e.g. ConversationDelegate)
-        var cls: Class<*>? = activity.javaClass
-        while (cls != null && cls != Activity::class.java && cls != Any::class.java) {
-            for (field in cls.declaredFields) {
-                if (field.type.isPrimitive) continue
-                val typeName = field.type.name
-                if (typeName.startsWith("java.") || typeName.startsWith("android.") || typeName.startsWith("androidx.")) {
-                    continue
-                }
-                val delegate = runCatching {
-                    field.isAccessible = true
-                    field.get(activity)
-                }.getOrNull() ?: continue
-                extractFMessagesFromHolderFields(delegate, found, stopAtAndroidView = false)
-                if (found.isNotEmpty()) return found.values.toList()
-            }
-            cls = cls.superclass
-        }
-        return found.values.toList()
+        return if (found.size == 1) found.values.toList() else emptyList()
     }
 
     private fun extractFMessagesFromHolderFields(
@@ -626,23 +625,23 @@ class ContextMenuActionProvider(
                 val isDirectOrInterfaceMatch = FMessageWpp.TYPE.isAssignableFrom(fType) ||
                     FMessageWpp.Key.TYPE.isAssignableFrom(fType) ||
                     (fType != Any::class.java && fType.isInterface && fType.isAssignableFrom(FMessageWpp.TYPE))
-                val isContainer = Collection::class.java.isAssignableFrom(fType) ||
-                    Map::class.java.isAssignableFrom(fType) ||
-                    fType.isArray
+                // Never inspect Map fields (WhatsApp uses Maps for chat-wide message/view caches, never for an Album list!)
+                val isListOrArray = List::class.java.isAssignableFrom(fType) || fType.isArray
                 val isNestedWhatsappHolder = holderDepth == 0 &&
+                    out.isEmpty() &&
                     !View::class.java.isAssignableFrom(fType) &&
                     !fTypeName.startsWith("java.") &&
                     !fTypeName.startsWith("android.") &&
                     !fTypeName.startsWith("androidx.")
 
-                if (!isDirectOrInterfaceMatch && !isContainer && !isNestedWhatsappHolder) continue
+                if (!isDirectOrInterfaceMatch && !isListOrArray && !isNestedWhatsappHolder) continue
 
                 runCatching {
                     field.isAccessible = true
                     val value = field.get(holder) ?: return@runCatching
-                    if (isDirectOrInterfaceMatch || isContainer) {
+                    if (isDirectOrInterfaceMatch || isListOrArray) {
                         extractFMessagesFromObject(value, out, 1)
-                    } else if (isNestedWhatsappHolder && out.size <= 1) {
+                    } else if (isNestedWhatsappHolder && out.isEmpty()) {
                         extractFMessagesFromHolderFields(value, out, stopAtAndroidView = false, holderDepth = holderDepth + 1)
                     }
                 }
@@ -669,30 +668,18 @@ class ContextMenuActionProvider(
             return
         }
         when (obj) {
-            is Collection<*> -> {
-                if (obj.isEmpty() || obj.size > 300) return
+            is List<*> -> {
+                if (obj.isEmpty() || obj.size > 120) return
                 val wrapped = wrapElementsAsFMessages(obj)
                 if (isCoherentAlbumOrSelection(wrapped)) {
                     wrapped.forEach { putFMessage(out, it) }
                 }
             }
             is Array<*> -> {
-                if (obj.isEmpty() || obj.size > 300) return
+                if (obj.isEmpty() || obj.size > 120) return
                 val wrapped = wrapElementsAsFMessages(obj.asList())
                 if (isCoherentAlbumOrSelection(wrapped)) {
                     wrapped.forEach { putFMessage(out, it) }
-                }
-            }
-            is Map<*, *> -> {
-                if (obj.isEmpty() || obj.size > 300) return
-                val fromValues = wrapElementsAsFMessages(obj.values)
-                if (fromValues.isNotEmpty() && isCoherentAlbumOrSelection(fromValues)) {
-                    fromValues.forEach { putFMessage(out, it) }
-                } else {
-                    val fromKeys = wrapElementsAsFMessages(obj.keys)
-                    if (fromKeys.isNotEmpty() && isCoherentAlbumOrSelection(fromKeys)) {
-                        fromKeys.forEach { putFMessage(out, it) }
-                    }
                 }
             }
         }
@@ -710,12 +697,35 @@ class ContextMenuActionProvider(
         return emptyList()
     }
 
+    /**
+     * Strictly accepts either a single message (`size == 1`) or an actual WhatsApp Album bubble (`size >= 4`)
+     * from the exact same chat, sender, and simultaneous send batch (`<= 3s` span), rejecting chat message caches!
+     */
     private fun isCoherentAlbumOrSelection(items: List<FMessageWpp>): Boolean {
         if (items.isEmpty()) return false
         if (items.size == 1) return true
-        val firstTs = items.first().timeStamp
-        val lastTs = items.last().timeStamp
-        if (firstTs > 0L && lastTs > 0L && abs(lastTs - firstTs) > 300_000L) {
+        if (items.size < 4) return false
+
+        val firstKey = runCatching { items.first().key }.getOrNull() ?: return false
+        val firstChat = runCatching { firstKey.remoteJid.userRawString }.getOrNull()
+        val firstFromMe = firstKey.isFromMe
+        var minTs = Long.MAX_VALUE
+        var maxTs = Long.MIN_VALUE
+
+        for (fm in items) {
+            val k = runCatching { fm.key }.getOrNull() ?: return false
+            if (k.isFromMe != firstFromMe) return false
+            val chat = runCatching { k.remoteJid.userRawString }.getOrNull()
+            if (!firstChat.isNullOrBlank() && !chat.isNullOrBlank() && chat != firstChat) return false
+            val mType = fm.mediaType
+            if (mType !in setOf(1, 3, 13) && !fm.isMediaFile) return false
+            val ts = fm.timeStamp
+            if (ts > 0L) {
+                if (ts < minTs) minTs = ts
+                if (ts > maxTs) maxTs = ts
+            }
+        }
+        if (minTs <= maxTs && (maxTs - minTs) > 3_500L) {
             return false
         }
         return true

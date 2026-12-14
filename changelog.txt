@@ -1,16 +1,11 @@
-[WA-NI-ULTRA 1.8.6]
-
-[ADDED & IMPROVED]
-* Upgraded Animated & Sound Sticker Engine to Nickzzap / ZapFast Ultra HD Level:
-  - Vendored native C `libwebp 1.5.0` + `libwebpmux` (`WebPAnimEncoder`) with ARM NEON SIMD and `hqdn3d`-equivalent spatial-temporal 3D camera denoising (`WebpNativeBridge.cpp`)
-  - Raised animated sticker payload limit from `500 KB` to WhatsApp's true `1 MB` High-Quality budget (`990 KB` WebP payload + `256 KB` Opus 48 kHz VBR audio)
-  - Raised video & sound-sticker duration up to full `60 seconds` (`1 minute`) with 22 monotonic quality tiers (`up to 30 FPS @ 512x512`) selected via fast binary search
-  - Anchored video (`HardwareVideoFrameDecoder`) and 48 kHz Opus (`AudioOpusConverter`) timestamps to `PTS - STARTPTS` with adaptive 64/48/36 kbps VBR for 1:1 A/V sync up to 60s
+[WA-NI-ULTRA 1.8.7]
 
 [FIXED]
-* Eliminated `OutOfMemoryError` (`256 MB` Java heap growth limit) inside `com.whatsapp`:
-  - Replaced `List<Bitmap>` RAM accumulation with single-Bitmap GPU streaming (`~2 MB` flat Java heap even for 60s @ 30 FPS)
-  - Replaced full-track PCM heap buffering in `AudioOpusConverter` with 32 KB packet-by-packet native streaming
-  - Replaced in-memory `resp.body.bytes()` + `cipher.doFinal` (128 MB spike) in `StickerBotFeature.downloadAndDecryptFromTable` with 16 KB streaming disk decryption
-  - Replaced multi-MB `JSONObject` Base64 string duplication in `SoundBotClient` with chunked 24 KB Base64 socket streaming (preserving 100% identical Baileys delivery wire format)
-  - Cleared static `lastLongClickMessages` album references on `PopupWindow.dismiss()` in `ContextMenuActionProvider`
+* Fixed >5 MB Static/Blurred Animated Stickers in Native `libwebp`:
+  - Fixed `ctx->config.alpha_compression = 1` in `WebpNativeBridge.cpp` (previously `alpha_compression = 0` caused `WebPAnimEncoder`'s delta-blended `ANMF` masks to write 262 KB of raw uncompressed `ALPH` per frame -> >5 MB WebP; now VP8L-compressed to ~200 bytes so stickers stay strictly `<= 1 MB` and animate smoothly!)
+  - Added hard `maxFinalBytes` (`1 MB` / `500 KB`) enforcement and ultra-compact safety floor tiers in `WebpStickerEncoder.kt`
+* Blocked Duplicate Concurrent Sticker Operations on the Same Media:
+  - Added unified `activeMediaLocks` + `activeCommandRows` in `StickerBotFeature.kt` shared across both Reaction-Tray buttons (`Figurinha` / `Fig. c/ Som`) and Chat Commands (`/fig`, `/s`, `/figsom`, `/ss`) so tapping or sending commands multiple times while an item is already being processed is blocked immediately
+* Fixed Unselected Media Capture (Strict Selected/Marked Media & Real 4+ Album Isolation):
+  - Removed the 15-second neighbor window scan and unselected chat scan in `StickerBotFeature.kt` (now strictly uses WhatsApp's official `message_association` and `message_group_id > 0` for genuine 4+ Album bubbles, and converts ONLY the 1 marked item when marking a single media or an item inside an opened album)
+  - Hardened `ContextMenuActionProvider.kt` to stop at the long-pressed `ConversationRow` without scanning chat `Map`/delegate caches

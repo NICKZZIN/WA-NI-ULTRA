@@ -117,6 +117,78 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         })
 
     private val inProgressKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val activeCommandRows: MutableSet<Long> = ConcurrentHashMap.newKeySet()
+    private val completedCommandRows: MutableSet<Long> =
+        Collections.synchronizedSet(object : LinkedHashSet<Long>() {
+            override fun add(element: Long): Boolean {
+                val added = super.add(element)
+                if (size > 400) {
+                    val it = iterator()
+                    if (it.hasNext()) {
+                        it.next()
+                        it.remove()
+                    }
+                }
+                return added
+            }
+        })
+
+    // Unified active-media lock shared between Reaction-Tray buttons and Chat Commands:
+    // prevents creating duplicate stickers of the same image/video/album while an operation is already running!
+    private val activeMediaLocks: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    private fun buildMediaLockTokens(
+        rowIds: Collection<Long> = emptyList(),
+        keyIds: Collection<String> = emptyList(),
+        files: Collection<File> = emptyList()
+    ): Set<String> {
+        val out = LinkedHashSet<String>()
+        for (r in rowIds) {
+            if (r > 0L) out.add("row:$r")
+        }
+        for (k in keyIds) {
+            val clean = k.trim()
+            if (clean.isNotEmpty() && !clean.startsWith("row_")) {
+                out.add("key:$clean")
+            }
+        }
+        for (f in files) {
+            out.add("file:${f.absolutePath}")
+        }
+        return out
+    }
+
+    private fun tryAcquireMediaLocks(tokens: Set<String>, holder: MutableSet<String>): Boolean {
+        if (tokens.isEmpty()) return true
+        synchronized(activeMediaLocks) {
+            if (tokens.any { activeMediaLocks.contains(it) }) {
+                return false
+            }
+            activeMediaLocks.addAll(tokens)
+            holder.addAll(tokens)
+            return true
+        }
+    }
+
+    private fun expandHeldMediaLocks(holder: MutableSet<String>, extraTokens: Set<String>): Boolean {
+        if (extraTokens.isEmpty()) return true
+        synchronized(activeMediaLocks) {
+            val fresh = extraTokens.filterNot { holder.contains(it) }
+            if (fresh.any { activeMediaLocks.contains(it) }) {
+                return false
+            }
+            activeMediaLocks.addAll(fresh)
+            holder.addAll(fresh)
+            return true
+        }
+    }
+
+    private fun releaseMediaLocks(holder: Set<String>) {
+        if (holder.isEmpty()) return
+        synchronized(activeMediaLocks) {
+            activeMediaLocks.removeAll(holder)
+        }
+    }
 
     // Zero-battery worker pool: 1 thread max, terminates completely after 15s idle
     private val botWorker = ThreadPoolExecutor(
@@ -521,7 +593,12 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         rawText: String
     ) {
         if (completedKeys.contains(keyId)) return
+        if (rowId > 0L && completedCommandRows.contains(rowId)) return
         if (!inProgressKeys.add(keyId)) return
+        if (rowId > 0L && !activeCommandRows.add(rowId)) {
+            inProgressKeys.remove(keyId)
+            return
+        }
 
         botWorker.execute {
             try {
@@ -529,6 +606,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 processCommand(db, rowId, chatRowId, keyId, fromMe, messageType, parsed, rawText)
             } finally {
                 inProgressKeys.remove(keyId)
+                if (rowId > 0L) activeCommandRows.remove(rowId)
             }
         }
     }
@@ -540,19 +618,25 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             val activeDb = liveMsgStoreDb
             val isInsideOpenedAlbum = activity.javaClass.name.contains("Album", ignoreCase = true)
 
-            // Expand SQLite album cluster when holding an Album bubble in main chat (works even if 0 items are downloaded!)
+            // Inside an opened album (`MediaAlbumActivity`), NEVER expand beyond the single long-pressed item!
+            // In main chat, ONLY expand if WhatsApp itself linked the bubble as an official 4+ Album!
             val sqlAlbumRows: List<AlbumRowMeta> = if (!isInsideOpenedAlbum && fMessages.isNotEmpty() && activeDb != null && activeDb.isOpen) {
                 resolveSqlAlbumForFMessages(fMessages, activeDb)
             } else {
                 emptyList()
             }
 
-            val mediaItems = fMessages.filter { fm ->
+            val rawMediaItems = fMessages.filter { fm ->
                 val effType = resolveEffectiveMediaType(fm)
                 !fm.isViewOnce && (
                     effType in setOf(1, 3, 13) ||
                         (fm.isMediaFile && effType !in setOf(2, 9, 20, 82))
                     )
+            }
+            val mediaItems = if (isInsideOpenedAlbum && rawMediaItems.size > 1) {
+                listOf(rawMediaItems.first())
+            } else {
+                rawMediaItems
             }
 
             if (mediaItems.isEmpty() && sqlAlbumRows.isEmpty()) return@registerMulti emptyList()
@@ -569,6 +653,57 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             val anchorFm = fMessages.firstOrNull()
             val actions = ArrayList<ContextMenuActionProvider.ContextMenuAction>(2)
 
+            val dispatchContextSticker = { wantSound: Boolean ->
+                val rowIds = ArrayList<Long>()
+                val keyIds = ArrayList<String>()
+                val files = ArrayList<File>()
+
+                anchorFm?.let { afm ->
+                    if (afm.rowId > 0L) rowIds.add(afm.rowId)
+                    runCatching { afm.key.messageID }.getOrNull()?.let(keyIds::add)
+                }
+                for (fm in mediaItems) {
+                    if (fm.rowId > 0L) rowIds.add(fm.rowId)
+                    runCatching { fm.key.messageID }.getOrNull()?.let(keyIds::add)
+                    runCatching { fm.mediaFile }.getOrNull()?.takeIf { it.exists() }?.let(files::add)
+                }
+                for (sr in sqlAlbumRows) {
+                    if (sr.rowId > 0L) rowIds.add(sr.rowId)
+                }
+                if (rowIds.isEmpty() && activeDb != null && activeDb.isOpen) {
+                    for (kid in keyIds) {
+                        runCatching {
+                            activeDb.rawQuery(
+                                "SELECT _id FROM message WHERE key_id = ? ORDER BY _id DESC LIMIT 1",
+                                arrayOf(kid)
+                            ).use { c -> if (c.moveToFirst()) rowIds.add(c.getLong(0)) }
+                        }
+                    }
+                }
+
+                val initialTokens = buildMediaLockTokens(rowIds, keyIds, files)
+                val heldLocks = LinkedHashSet<String>()
+                if (!tryAcquireMediaLocks(initialTokens, heldLocks)) {
+                    val busyMsg = "⏳ Esta mídia já está sendo transformada em figurinha! Aguarde terminar."
+                    StickerBotConsole.emitFromXposed(Utils.application, busyMsg)
+                    Utils.showToast(busyMsg, Toast.LENGTH_SHORT)
+                } else {
+                    botWorker.execute {
+                        try {
+                            executeContextMenuStickerBatch(
+                                mediaItems = mediaItems,
+                                sqlAlbumRows = sqlAlbumRows,
+                                anchorFm = anchorFm,
+                                wantSound = wantSound,
+                                heldLocks = heldLocks
+                            )
+                        } finally {
+                            releaseMediaLocks(heldLocks)
+                        }
+                    }
+                }
+            }
+
             // Button 1: Compact "Figurinha" pill (for photos, GIFs, and videos WITHOUT sound)
             actions.add(
                 ContextMenuActionProvider.ContextMenuAction(
@@ -576,14 +711,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                     icon = R.drawable.ic_media,
                     autoDismiss = true
                 ) {
-                    botWorker.execute {
-                        executeContextMenuStickerBatch(
-                            mediaItems = mediaItems,
-                            sqlAlbumRows = sqlAlbumRows,
-                            anchorFm = anchorFm,
-                            wantSound = false
-                        )
-                    }
+                    dispatchContextSticker(false)
                 }
             )
 
@@ -595,14 +723,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                         icon = R.drawable.ic_sound_sticker,
                         autoDismiss = true
                     ) {
-                        botWorker.execute {
-                            executeContextMenuStickerBatch(
-                                mediaItems = mediaItems,
-                                sqlAlbumRows = sqlAlbumRows,
-                                anchorFm = anchorFm,
-                                wantSound = true
-                            )
-                        }
+                        dispatchContextSticker(true)
                     }
                 )
             }
@@ -642,15 +763,24 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             }
         }
         if (rowId <= 0L || chatRowId <= 0L) return emptyList()
-        val cluster = expandAlbumCluster(db, chatRowId, rowId, forwardOnly = false)
-        return if (cluster.size >= 2) cluster else emptyList()
+        // Long-pressing an Album bubble in main chat (`!isInsideOpenedAlbum`) may pass either the parent row
+        // or the first child row of that album bubble -> allow official album lookup ONLY (4+ real albums).
+        val cluster = expandAlbumCluster(
+            db = db,
+            chatRowId = chatRowId,
+            anchorRowId = rowId,
+            forwardOnly = false,
+            allowChildToExpandParent = true
+        )
+        return if (cluster.size >= 4) cluster else emptyList()
     }
 
     private fun executeContextMenuStickerBatch(
         mediaItems: List<FMessageWpp>,
         sqlAlbumRows: List<AlbumRowMeta>,
         anchorFm: FMessageWpp?,
-        wantSound: Boolean
+        wantSound: Boolean,
+        heldLocks: MutableSet<String>
     ) {
         val app = Utils.application
         if (wantSound && !isSoundEngineEnabled()) {
@@ -671,7 +801,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         // Pre-wake On-Demand Baileys engine in parallel while GPU decodes & encodes WebP!
         wakeBotEngineInBackground(app)
 
-        val useSqlAlbum = sqlAlbumRows.size >= 2 && sqlAlbumRows.size >= mediaItems.size && activeDb != null && activeDb.isOpen
+        val useSqlAlbum = sqlAlbumRows.size >= 4 && sqlAlbumRows.size >= mediaItems.size && activeDb != null && activeDb.isOpen
         val totalCount = if (useSqlAlbum) {
             minOf(sqlAlbumRows.size, MAX_ALBUM_ITEMS)
         } else {
@@ -719,6 +849,13 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 StickerBotConsole.emitFromXposed(app, "Item ${idx + 1}: mídia ainda não disponível.")
                 continue
             }
+            expandHeldMediaLocks(
+                heldLocks,
+                buildMediaLockTokens(
+                    keyIds = listOfNotNull(quoteKeyId),
+                    files = listOf(file)
+                )
+            )
 
             val isGifItem = effType == 13 ||
                 file.extension.equals("gif", ignoreCase = true) ||
@@ -951,6 +1088,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         cmd: BotCmd,
         rawText: String
     ) {
+        val heldLocks = LinkedHashSet<String>()
         try {
             val chatJid = resolveChatJid(db, chatRowId)
             if (chatJid.isNullOrEmpty() || chatJid == "status@broadcast") return
@@ -961,15 +1099,35 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
 
             if (cmd == BotCmd.LIMITS) {
                 markCommandCompleted(keyId)
+                if (rowId > 0L) completedCommandRows.add(rowId)
                 StickerBotConsole.emitFromXposed(Utils.application, "Comando /limites respondido em $chatJid")
                 WppCore.sendMessageToJid(chatJid, LIMITS_MESSAGE)
                 return
             }
 
-            // Immediately show ⏳ hourglass and wake On-Demand engine BEFORE media download/transcode!
-            wakeBotEngineInBackground(Utils.application)
             val earlyQuotedRowId = peekQuotedTargetRowId(db, rowId, messageType)
             val earlyAnchorRowId = if (earlyQuotedRowId > 0L) earlyQuotedRowId else rowId
+
+            // Prevent duplicate sticker creation if this target media is ALREADY being processed
+            // (whether triggered by a reaction-tray button OR by another chat command!)
+            if (earlyQuotedRowId > 0L || messageType != 0) {
+                val targetKey = queryKeyIdByRowId(db, earlyAnchorRowId)
+                val earlyTokens = buildMediaLockTokens(
+                    rowIds = listOf(earlyAnchorRowId),
+                    keyIds = listOfNotNull(targetKey)
+                )
+                if (!tryAcquireMediaLocks(earlyTokens, heldLocks)) {
+                    markCommandCompleted(keyId)
+                    if (rowId > 0L) completedCommandRows.add(rowId)
+                    val busyMsg = "⏳ Esta mídia já está sendo transformada em figurinha! Aguarde terminar."
+                    StickerBotConsole.emitFromXposed(Utils.application, busyMsg)
+                    if (fromMe) Utils.showToast(busyMsg, Toast.LENGTH_SHORT)
+                    return
+                }
+            }
+
+            // Immediately show ⏳ hourglass and wake On-Demand engine BEFORE media download/transcode!
+            wakeBotEngineInBackground(Utils.application)
             val commandFm = resolveFMessageByRowOrKey(db, rowId, keyId, chatJid)
             val earlyReactionFm = if (earlyAnchorRowId != rowId) {
                 resolveFMessageByRowOrKey(db, earlyAnchorRowId, null, chatJid) ?: commandFm
@@ -980,6 +1138,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
 
             if (cmd == BotCmd.SOUND_STICKER && !isSoundEngineEnabled()) {
                 markCommandCompleted(keyId)
+                if (rowId > 0L) completedCommandRows.add(rowId)
                 val offMsg = "🔊 Figurinhas com Som (/figsom | /ss) estão desativadas no Painel do Bot WA-NI-ULTRA."
                 StickerBotConsole.emitFromXposed(Utils.application, offMsg)
                 sendSafeReaction(earlyReactionFm, "❌")
@@ -1005,6 +1164,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                     return
                 }
                 markCommandCompleted(keyId)
+                if (rowId > 0L) completedCommandRows.add(rowId)
                 if (resolution.expiredByAgeLimit) {
                     val maxMin = getMaxCaptureAgeMinutes()
                     val expiredMsg = "⏱️ Mídia ignorada: mensagem mais antiga que o limite de $maxMin min configurado no bot."
@@ -1040,6 +1200,19 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 return
             }
 
+            // Lock all resolved media rows/files so neither reaction buttons nor a second command can duplicate them
+            val batchRowIds = rawBatch.mapNotNull { it.sourceRowId.takeIf { r -> r > 0L } }
+            val batchKeyIds = batchRowIds.mapNotNull { r -> queryKeyIdByRowId(db, r) }
+            val batchFiles = rawBatch.map { it.visualFile }
+            if (!expandHeldMediaLocks(heldLocks, buildMediaLockTokens(batchRowIds, batchKeyIds, batchFiles))) {
+                markCommandCompleted(keyId)
+                if (rowId > 0L) completedCommandRows.add(rowId)
+                val busyMsg = "⏳ Esta mídia já está sendo transformada em figurinha! Aguarde terminar."
+                StickerBotConsole.emitFromXposed(Utils.application, busyMsg)
+                if (fromMe) Utils.showToast(busyMsg, Toast.LENGTH_SHORT)
+                return
+            }
+
             // /figsom (/ss) is EXCLUSIVELY for videos with sound!
             val mediaBatch = if (cmd == BotCmd.SOUND_STICKER) {
                 rawBatch.filter { it.isVideo && !it.isGif }
@@ -1048,6 +1221,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             }
 
             markCommandCompleted(keyId)
+            if (rowId > 0L) completedCommandRows.add(rowId)
             val anchorRowForReaction = rawBatch.first().sourceRowId.takeIf { it > 0L }
                 ?: resolution.anchorRowId.takeIf { it > 0L }
                 ?: rowId
@@ -1111,6 +1285,8 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         } catch (t: Throwable) {
             logDebug(t)
             StickerBotConsole.emitFromXposed(Utils.application, "Erro no bot: ${t.message}")
+        } finally {
+            releaseMediaLocks(heldLocks)
         }
     }
 
@@ -2862,9 +3038,15 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 val result = ArrayList<ResolvedMediaPair>()
                 result.add(buildMediaPair(ownFile, messageType, separateAudio, messageRowId))
 
-                // Give WhatsApp a moment to finish inserting any uncaptioned sibling rows of an outgoing album
-                Thread.sleep(650L)
-                val forwardSiblings = expandAlbumCluster(db, chatRowId, messageRowId, forwardOnly = true)
+                // Give WhatsApp a moment to finish inserting any uncaptioned sibling rows ONLY if sending a 4+ outgoing album
+                Thread.sleep(500L)
+                val forwardSiblings = expandAlbumCluster(
+                    db = db,
+                    chatRowId = chatRowId,
+                    anchorRowId = messageRowId,
+                    forwardOnly = true,
+                    allowChildToExpandParent = true
+                )
                 for (sib in forwardSiblings) {
                     if (sib.rowId == messageRowId) continue
                     val sibFile = resolveSingleRowMediaFile(db, sib.rowId, sib.messageType, allowCdnDownload = true)
@@ -2890,27 +3072,26 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         if (!quotedKeyId.isNullOrBlank()) {
             val isQuotedAudio = quotedType == 2 || (quotedFile != null && isAudioOnly(quotedFile, quotedType))
 
-            // Case C: Quoted message is an audio/voice note (replying to an audio with /figsom after sending an image/album)
+            // Case C: Quoted message is an audio/voice note (never scan unselected earlier chat media!)
             if (isQuotedAudio) {
-                if (wantSound && quotedFile != null) {
-                    val recentCluster = findRecentVisualClusterInChat(db, chatRowId, messageRowId)
-                    if (recentCluster.isNotEmpty()) {
-                        return MediaResolutionResult(
-                            recentCluster.map { buildMediaPair(it.first, it.second, quotedFile, it.third) },
-                            anchorRowId = recentCluster.first().third
-                        )
-                    }
-                }
                 return MediaResolutionResult(
                     emptyList(),
                     anchorRowId = quotedOriginalRowId.takeIf { it > 0L } ?: messageRowId
                 )
             }
 
-            // Case B: Quoted message is visual media or an Album bubble (including FMessageAlbum parent row 73/83/etc.)!
+            // Case B: Quoted message is visual media or an Album bubble (`FMessageAlbum` parent row 73/83/etc.)!
+            // IMPORTANT: `allowChildToExpandParent = false` ensures that if the user opened an album and marked 1 specific
+            // video/photo inside it (or marked 1 standalone video among several sent in chat), ONLY that 1 marked item is used!
             if (quotedOriginalRowId > 0L && chatRowId > 0L) {
-                val cluster = expandAlbumCluster(db, chatRowId, quotedOriginalRowId, forwardOnly = false)
-                if (cluster.size >= 2 || (cluster.size == 1 && cluster[0].rowId != quotedOriginalRowId)) {
+                val cluster = expandAlbumCluster(
+                    db = db,
+                    chatRowId = chatRowId,
+                    anchorRowId = quotedOriginalRowId,
+                    forwardOnly = false,
+                    allowChildToExpandParent = false
+                )
+                if (cluster.size >= 4 || (cluster.isNotEmpty() && cluster.any { it.rowId != quotedOriginalRowId })) {
                     val batch = ArrayList<ResolvedMediaPair>(cluster.size)
                     for (item in cluster) {
                         if (item.timestamp > 0L && (nowMs - item.timestamp) > maxAgeMs) continue
@@ -2965,46 +3146,61 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
     }
 
     /**
-     * Finds all media rows belonging to the same WhatsApp Album / multi-send batch around [anchorRowId]:
-     * 1. First queries WhatsApp's official `message_association` table (handles `FMessageAlbum` parent rows
-     *    such as `"📷 7 fotos"` where `anchorRowId` has `message_type = 73/83` and zero own `message_media` row!).
-     * 2. Falls back to contiguous sibling window scan (also handling non-media parent album container rows).
+     * Strictly resolves ONLY genuine WhatsApp 4+ Media Albums — NEVER grouping separate photos/videos sent in chat!
+     *
+     * Uses WhatsApp's own official SQLite album links:
+     * 1. `message_association` (`parent_message_row_id` <-> `associated_message_row_id` for `FMessageAlbum` bubbles).
+     * 2. `message.message_group_id > 0` (when WhatsApp links 4+ items via a shared non-zero group ID).
+     * 3. Non-visual `FMessageAlbum` container row (`message_type` e.g. 73/83/101, not 0/1/2/3/13/20), or
+     *    `forwardOnly` outgoing 4+ gallery batch sent at the exact same second (`<= 1.2s` span, `>= 4` items).
      */
     private fun expandAlbumCluster(
         db: SQLiteDatabase,
         chatRowId: Long,
         anchorRowId: Long,
-        forwardOnly: Boolean
+        forwardOnly: Boolean,
+        allowChildToExpandParent: Boolean = false
     ): List<AlbumRowMeta> {
         if (!db.isOpen || chatRowId <= 0L || anchorRowId <= 0L) return emptyList()
 
-        // 1. Official WhatsApp Album association lookup (`message_association`)
-        val associatedRows = queryAssociatedAlbumRows(db, anchorRowId, forwardOnly)
+        // 1. Official WhatsApp `message_association` table
+        val (associatedRows, isChildOfParentAlbum) = queryAssociatedAlbumRows(
+            db = db,
+            anchorRowId = anchorRowId,
+            forwardOnly = forwardOnly,
+            allowChildToExpandParent = allowChildToExpandParent
+        )
         if (associatedRows.isNotEmpty()) {
             return associatedRows.take(MAX_ALBUM_ITEMS)
         }
+        // If user explicitly marked 1 specific child item inside an opened album (`!allowChildToExpandParent`), stop here!
+        if (isChildOfParentAlbum && !allowChildToExpandParent) {
+            return emptyList()
+        }
 
-        // 2. Contiguous window scan around anchorRowId
-        val minId = if (forwardOnly) anchorRowId else (anchorRowId - 150L).coerceAtLeast(1L)
-        val maxId = anchorRowId + 150L
+        // 2. Official WhatsApp `message_group_id > 0` column on `message` table (requires >= 4 items for an Album)
+        val groupedRows = queryMessageGroupAlbumRows(db, chatRowId, anchorRowId, forwardOnly)
+        if (groupedRows.size >= 4) {
+            return groupedRows.take(MAX_ALBUM_ITEMS)
+        }
+
+        // 3. Parent Album container row (`message_type` not in 0/1/2/3/13/20, e.g. 73/83 "📷 7 fotos")
+        //    OR outgoing captioned 4+ gallery batch (`forwardOnly == true`, inserted within <= 1.2s!)
+        val minId = if (forwardOnly) anchorRowId else (anchorRowId - 80L).coerceAtLeast(1L)
+        val maxId = anchorRowId + 80L
         val rows = queryAlbumWindowRows(db, chatRowId, minId, maxId)
         val anchorIdx = rows.indexOfFirst { it.rowId == anchorRowId }
         if (anchorIdx < 0) return emptyList()
-
         val anchor = rows[anchorIdx]
 
-        // If anchor is a parent Album container row (e.g. message_type = 73/83/101, not 1/3/13),
-        // gather all adjacent visual rows from the same sender within 20s of anchor.timestamp!
         if (anchor.messageType !in setOf(1, 3, 13)) {
-            if (anchor.messageType == 0 || anchor.messageType == 2 || anchor.messageType == 20) {
-                return emptyList()
-            }
+            if (anchor.messageType in setOf(0, 2, 9, 20, 82)) return emptyList()
             val gathered = ArrayList<AlbumRowMeta>()
             if (!forwardOnly) {
                 var backIdx = anchorIdx - 1
                 while (backIdx >= 0 && gathered.size < MAX_ALBUM_ITEMS) {
                     val r = rows[backIdx]
-                    if (r.fromMe != anchor.fromMe || abs(r.timestamp - anchor.timestamp) > 20_000L) break
+                    if (r.fromMe != anchor.fromMe || abs(r.timestamp - anchor.timestamp) > 2_500L) break
                     if (r.messageType in setOf(1, 3, 13)) {
                         gathered.add(0, r)
                     } else if (gathered.isNotEmpty()) {
@@ -3016,7 +3212,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             var fwdIdx = anchorIdx + 1
             while (fwdIdx < rows.size && gathered.size < MAX_ALBUM_ITEMS) {
                 val r = rows[fwdIdx]
-                if (r.fromMe != anchor.fromMe || abs(r.timestamp - anchor.timestamp) > 20_000L) break
+                if (r.fromMe != anchor.fromMe || abs(r.timestamp - anchor.timestamp) > 2_500L) break
                 if (r.messageType in setOf(1, 3, 13)) {
                     gathered.add(r)
                 } else if (gathered.isNotEmpty()) {
@@ -3024,39 +3220,42 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 }
                 fwdIdx++
             }
-            return gathered
+            return if (gathered.size >= 4) gathered else emptyList()
         }
 
-        var startIdx = anchorIdx
-        if (!forwardOnly && anchor.text.isBlank()) {
-            while (startIdx > 0) {
-                val prev = rows[startIdx - 1]
-                val curr = rows[startIdx]
-                if (!areAlbumSiblings(anchor, prev, curr, allowEarlierCaption = true)) break
-                startIdx--
-                if (prev.text.isNotBlank()) break
-            }
+        // For regular visual messages (`message_type in 1, 3, 13`), ONLY expand when sending an outgoing
+        // captioned 4+ gallery album (`forwardOnly == true`) inserted in the exact same instant (<= 1.2s)!
+        // NEVER scan neighbors for already-sent messages in chat (prevents grabbing unselected videos/images!).
+        if (!forwardOnly) {
+            return emptyList()
         }
 
         var endIdx = anchorIdx
-        while (endIdx + 1 < rows.size && (endIdx - startIdx + 1) < MAX_ALBUM_ITEMS) {
+        while (endIdx + 1 < rows.size && (endIdx - anchorIdx + 1) < MAX_ALBUM_ITEMS) {
             val curr = rows[endIdx]
             val next = rows[endIdx + 1]
-            if (!areAlbumSiblings(anchor, curr, next, allowEarlierCaption = (endIdx == startIdx))) break
+            if (next.messageType !in setOf(1, 3, 13)) break
+            if (next.fromMe != anchor.fromMe) break
+            if (next.text.isNotBlank()) break
+            if (next.rowId - curr.rowId > 2L) break
+            if (abs(next.timestamp - anchor.timestamp) > 1_200L) break
             endIdx++
         }
 
-        return rows.subList(startIdx, endIdx + 1).filter { it.messageType in setOf(1, 3, 13) }
+        val batch = rows.subList(anchorIdx, endIdx + 1).filter { it.messageType in setOf(1, 3, 13) }
+        return if (batch.size >= 4) batch else emptyList()
     }
 
     private fun queryAssociatedAlbumRows(
         db: SQLiteDatabase,
         anchorRowId: Long,
-        forwardOnly: Boolean
-    ): List<AlbumRowMeta> {
-        if (!db.isOpen || anchorRowId <= 0L) return emptyList()
+        forwardOnly: Boolean,
+        allowChildToExpandParent: Boolean
+    ): Pair<List<AlbumRowMeta>, Boolean> {
+        if (!db.isOpen || anchorRowId <= 0L) return Pair(emptyList(), false)
         return runCatching {
             val childIds = LinkedHashSet<Long>()
+            var isChildOfAlbum = false
 
             // Case 1: anchorRowId IS the parent album message row (`parent_message_row_id`)
             db.rawQuery(
@@ -3069,7 +3268,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 }
             }
 
-            // Case 2: anchorRowId is one of the child media rows inside the album
+            // Case 2: anchorRowId is one of the child media rows inside an album
             if (childIds.isEmpty() && !forwardOnly) {
                 var parentId = -1L
                 db.rawQuery(
@@ -3079,18 +3278,26 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                     if (c.moveToFirst()) parentId = c.getLong(0)
                 }
                 if (parentId > 0L) {
+                    // Verify parentId is actually an Album container (has >= 4 visual children)
+                    val siblingIds = LinkedHashSet<Long>()
                     db.rawQuery(
                         "SELECT associated_message_row_id FROM message_association WHERE parent_message_row_id = ? ORDER BY associated_message_row_id ASC",
                         arrayOf(parentId.toString())
                     ).use { c ->
                         while (c.moveToNext()) {
-                            childIds.add(c.getLong(0))
+                            siblingIds.add(c.getLong(0))
+                        }
+                    }
+                    if (siblingIds.size >= 4) {
+                        isChildOfAlbum = true
+                        if (allowChildToExpandParent) {
+                            childIds.addAll(siblingIds)
                         }
                     }
                 }
             }
 
-            if (childIds.isEmpty()) return@runCatching emptyList()
+            if (childIds.size < 4) return@runCatching Pair(emptyList(), isChildOfAlbum)
 
             val idListSql = childIds.joinToString(",")
             val out = ArrayList<AlbumRowMeta>(childIds.size)
@@ -3112,27 +3319,56 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                     )
                 }
             }
-            out
-        }.getOrDefault(emptyList())
+            if (out.size >= 4) Pair(out, isChildOfAlbum) else Pair(emptyList(), isChildOfAlbum)
+        }.getOrDefault(Pair(emptyList(), false))
     }
 
-    private fun areAlbumSiblings(
-        anchor: AlbumRowMeta,
-        earlier: AlbumRowMeta,
-        later: AlbumRowMeta,
-        allowEarlierCaption: Boolean
-    ): Boolean {
-        if (earlier.messageType !in setOf(1, 3, 13) || later.messageType !in setOf(1, 3, 13)) return false
-        if (earlier.fromMe != anchor.fromMe || later.fromMe != anchor.fromMe) return false
-        if (anchor.senderJidRowId != -1L &&
-            (earlier.senderJidRowId != anchor.senderJidRowId || later.senderJidRowId != anchor.senderJidRowId)
-        ) {
-            return false
-        }
-        // Subsequent items (#2..N) of a WhatsApp album never have separate text captions
-        if (later.text.isNotBlank()) return false
-        if (!allowEarlierCaption && earlier.text.isNotBlank()) return false
-        return abs(later.timestamp - earlier.timestamp) <= 15_000L
+    private fun queryMessageGroupAlbumRows(
+        db: SQLiteDatabase,
+        chatRowId: Long,
+        anchorRowId: Long,
+        forwardOnly: Boolean
+    ): List<AlbumRowMeta> {
+        if (!db.isOpen || chatRowId <= 0L || anchorRowId <= 0L) return emptyList()
+        return runCatching {
+            var groupId = 0L
+            db.rawQuery(
+                "SELECT COALESCE(message_group_id, 0) FROM message WHERE _id = ? AND chat_row_id = ? LIMIT 1",
+                arrayOf(anchorRowId.toString(), chatRowId.toString())
+            ).use { c ->
+                if (c.moveToFirst()) groupId = c.getLong(0)
+            }
+            if (groupId <= 0L) return@runCatching emptyList()
+
+            val out = ArrayList<AlbumRowMeta>(16)
+            val sql = if (forwardOnly) {
+                "SELECT _id, message_type, from_me, timestamp, text_data FROM message " +
+                    "WHERE chat_row_id = ? AND message_group_id = ? AND _id >= ? AND message_type IN (1, 3, 13) ORDER BY _id ASC"
+            } else {
+                "SELECT _id, message_type, from_me, timestamp, text_data FROM message " +
+                    "WHERE chat_row_id = ? AND message_group_id = ? AND message_type IN (1, 3, 13) ORDER BY _id ASC"
+            }
+            val args = if (forwardOnly) {
+                arrayOf(chatRowId.toString(), groupId.toString(), anchorRowId.toString())
+            } else {
+                arrayOf(chatRowId.toString(), groupId.toString())
+            }
+            db.rawQuery(sql, args).use { c ->
+                while (c.moveToNext()) {
+                    out.add(
+                        AlbumRowMeta(
+                            rowId = c.getLong(0),
+                            messageType = c.getInt(1),
+                            fromMe = c.getInt(2),
+                            timestamp = c.getLong(3),
+                            senderJidRowId = -1L,
+                            text = if (c.isNull(4)) "" else c.getString(4).orEmpty().trim()
+                        )
+                    )
+                }
+            }
+            out
+        }.getOrDefault(emptyList())
     }
 
     private fun queryAlbumWindowRows(
@@ -3189,45 +3425,6 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             }
         }
         return out
-    }
-
-    private fun findRecentVisualClusterInChat(
-        db: SQLiteDatabase,
-        chatRowId: Long,
-        beforeRowId: Long
-    ): List<Triple<File, Int, Long>> {
-        if (chatRowId <= 0L) return emptyList()
-        val followUpWindowMs = minOf(180_000L, getMaxCaptureAgeMs())
-        val minTimestamp = System.currentTimeMillis() - followUpWindowMs
-        var recentRowId = -1L
-        var recentType = 0
-        runCatching {
-            db.rawQuery(
-                "SELECT _id, message_type FROM message WHERE chat_row_id = ? AND _id < ? " +
-                    "AND message_type IN (1, 3, 13) AND timestamp >= ? " +
-                    "ORDER BY _id DESC LIMIT 1",
-                arrayOf(chatRowId.toString(), beforeRowId.toString(), minTimestamp.toString())
-            ).use { cursor ->
-                if (cursor.moveToFirst()) {
-                    recentRowId = cursor.getLong(0)
-                    recentType = cursor.getInt(1)
-                }
-            }
-        }
-        if (recentRowId <= 0L) return emptyList()
-
-        val cluster = expandAlbumCluster(db, chatRowId, recentRowId, forwardOnly = false)
-        if (cluster.size >= 2) {
-            val resolved = ArrayList<Triple<File, Int, Long>>(cluster.size)
-            for (item in cluster) {
-                val f = resolveSingleRowMediaFile(db, item.rowId, item.messageType, allowCdnDownload = true)
-                if (f != null) resolved.add(Triple(f, item.messageType, item.rowId))
-            }
-            if (resolved.isNotEmpty()) return resolved
-        }
-
-        val singleFile = resolveSingleRowMediaFile(db, recentRowId, recentType, allowCdnDownload = true)
-        return if (singleFile != null) listOf(Triple(singleFile, recentType, recentRowId)) else emptyList()
     }
 
     private fun buildMediaPair(

@@ -94,7 +94,9 @@ object WebpStickerEncoder {
         NativeAnimTier(fps = 4,  quality = 8f,  innerSide = 160, denoise = true,  method = 4),
         NativeAnimTier(fps = 3,  quality = 6f,  innerSide = 144, denoise = true,  method = 4),
         NativeAnimTier(fps = 2,  quality = 5f,  innerSide = 128, denoise = true,  method = 4),
-        NativeAnimTier(fps = 1,  quality = 3f,  innerSide = 128, denoise = true,  method = 4)
+        NativeAnimTier(fps = 1,  quality = 3f,  innerSide = 128, denoise = true,  method = 4),
+        NativeAnimTier(fps = 1,  quality = 2f,  innerSide = 96,  denoise = true,  method = 4),
+        NativeAnimTier(fps = 1,  quality = 1f,  innerSide = 64,  denoise = true,  method = 4)
     )
 
     enum class FitMode {
@@ -557,12 +559,13 @@ object WebpStickerEncoder {
                 val rawWebp = chosen.tempFile.readBytes()
                 val withExif = injectWhatsAppExif(rawWebp, packName, author, opts.soundSha256Base64)
 
-                // Rare edge case: EXIF pushed a borderline 990 KB payload slightly above 1024 KB -> step down 1 tier
-                if (withExif.size > maxFinalBytes && bestAttempt != null) {
-                    val safeIdx = NATIVE_ANIM_TIERS.indexOfFirst {
+                // Strict 1 MB / 500 KB cap: never send an oversized WebP that WhatsApp turns into a blurred static image
+                if (withExif.size > maxFinalBytes) {
+                    val startDownIdx = NATIVE_ANIM_TIERS.indexOfFirst {
                         it.fps <= chosen.fps && it.quality.roundToInt() < chosen.quality
-                    }
-                    if (safeIdx >= 0) {
+                    }.let { if (it >= 0) it else NATIVE_ANIM_TIERS.lastIndex }
+
+                    for (safeIdx in startDownIdx..NATIVE_ANIM_TIERS.lastIndex) {
                         val safer = runTierPass(safeIdx)
                         if (safer?.tempFile != null && safer.tempFile.exists()) {
                             val saferWithExif = injectWhatsAppExif(
@@ -585,6 +588,9 @@ object WebpStickerEncoder {
                             }
                         }
                     }
+                    throw IllegalStateException(
+                        "O vídeo excedeu o limite máximo de ${maxFinalBytes / 1024} KB do WhatsApp (${withExif.size / 1024} KB). Use um trecho um pouco menor (ex.: /ss 0-30)."
+                    )
                 }
 
                 onLog?.invoke(
