@@ -27,32 +27,58 @@ import kotlin.math.roundToLong
 /**
  * Hardware-accelerated sequential video frame decoder (`MediaExtractor` + `MediaCodec` + `EGL14` + `GLES20`).
  *
- * Unlike `MediaMetadataRetriever` (which stutters on B-frames and Variable-Frame-Rate camera videos),
- * this decodes the H.264/HEVC/VP9 stream sequentially on the GPU, preserving exact microsecond
- * `presentationTimeUs` timestamps and automatic `SurfaceTexture` rotation so gestures of people and
- * animals play at 1:1 natural speed with zero skipped or repeated frames.
+ * Streams frames sequentially into a SINGLE reusable `Bitmap` (zero `List<Bitmap>` accumulation in RAM!),
+ * supporting 30 FPS and full 60-second clips inside WhatsApp's 256 MB Java heap without ever risking OOM,
+ * and anchoring timestamps to `ptsUs - startUs` (`PTS - STARTPTS`) for 0ms A/V sync drift.
  */
 object HardwareVideoFrameDecoder {
 
-    class DecodedStream(
-        val frames: List<Bitmap>,
-        val timestampsMs: LongArray,
-        val clipDurationMs: Long
+    class StreamResult(
+        val frameCount: Int,
+        val clipDurationMs: Long,
+        val sourceDurationMs: Long
     )
 
-    fun decodeSequentialFrames(
+    fun probeVideoDurationMs(videoFile: File): Long {
+        if (!videoFile.exists() || videoFile.length() < 64L) return 0L
+        val extractor = MediaExtractor()
+        return try {
+            FileInputStream(videoFile).use { fis -> extractor.setDataSource(fis.fd) }
+            var bestUs = 0L
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/") || mime.startsWith("audio/")) {
+                    val dur = getLongSafe(fmt, MediaFormat.KEY_DURATION, 0L)
+                    if (dur > bestUs) bestUs = dur
+                }
+            }
+            (bestUs / 1000L).coerceAtLeast(0L)
+        } catch (_: Throwable) {
+            0L
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
+    /**
+     * Decodes [videoFile] sequentially on the GPU from [startMs] for up to [maxDurationMs] at [targetFps],
+     * reusing a single [Bitmap] across all frames and invoking [onFrame] with `(reusableRawBitmap, ptsFromStartMs)`.
+     */
+    fun streamSequentialFrames(
         videoFile: File,
         startMs: Long,
         maxDurationMs: Long,
         targetFps: Int,
         maxFrames: Int,
-        transform512: (Bitmap) -> Bitmap
-    ): DecodedStream? {
+        onFrame: (rawBitmap: Bitmap, timestampMs: Int) -> Boolean
+    ): StreamResult? {
         if (!videoFile.exists() || videoFile.length() < 64L) return null
 
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
         var glSurface: OffscreenGlSurface? = null
+        var reusableRawBmp: Bitmap? = null
 
         return try {
             FileInputStream(videoFile).use { fis ->
@@ -81,28 +107,29 @@ object HardwareVideoFrameDecoder {
             val displayW = if (rotation == 90 || rotation == 270) rawHeight else rawWidth
             val displayH = if (rotation == 90 || rotation == 270) rawWidth else rawHeight
 
-            // Render at clean >=512px short-edge resolution (capped at 960px max edge for speed & low RAM)
+            // Render at crisp >=512px short-edge resolution (capped at 896px max edge for high GPU throughput & tiny RAM)
             val minSide = min(displayW, displayH).coerceAtLeast(1)
             val maxSide = max(displayW, displayH).coerceAtLeast(1)
             var scale = 1.0f
-            if (maxSide > 960) {
-                scale = 960f / maxSide.toFloat()
+            if (maxSide > 896) {
+                scale = 896f / maxSide.toFloat()
             }
             if (minSide * scale < 512f && minSide >= 512) {
                 scale = 512f / minSide.toFloat()
             }
-            val outW = (displayW * scale).toInt().coerceIn(64, 1088) and 0x7FFFFFFE
-            val outH = (displayH * scale).toInt().coerceIn(64, 1088) and 0x7FFFFFFE
+            val outW = (displayW * scale).toInt().coerceIn(64, 1024) and 0x7FFFFFFE
+            val outH = (displayH * scale).toInt().coerceIn(64, 1024) and 0x7FFFFFFE
 
             val startUs = (startMs.coerceAtLeast(0L)) * 1000L
             val requestedDurUs = (maxDurationMs.coerceAtLeast(300L)) * 1000L
-            val endUs = if (durationUs > startUs + 200_000L) {
+            val endUs = if (durationUs > startUs + 150_000L) {
                 min(durationUs, startUs + requestedDurUs)
             } else {
                 startUs + requestedDurUs
             }
 
-            val stepUs = (1_000_000.0 / targetFps.coerceIn(8, 24)).roundToLong().coerceAtLeast(40_000L)
+            val clampedFps = targetFps.coerceIn(1, 30)
+            val stepUs = (1_000_000.0 / clampedFps).roundToLong().coerceAtLeast(30_000L)
 
             extractor.selectTrack(videoTrackIndex)
             if (startUs > 0L) {
@@ -110,21 +137,20 @@ object HardwareVideoFrameDecoder {
             }
 
             glSurface = OffscreenGlSurface(outW, outH)
+            reusableRawBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
             decoder = MediaCodec.createDecoderByType(mime)
             decoder.configure(trackFormat, glSurface.surface, null, 0)
             decoder.start()
 
             val bufferInfo = MediaCodec.BufferInfo()
-            val outFrames = ArrayList<Bitmap>(min(maxFrames, 165))
-            val outPtsMs = ArrayList<Long>(min(maxFrames, 165))
-
             var inputDone = false
             var outputDone = false
             var nextWantedUs = startUs
-            var firstAcceptedUs = -1L
+            var anchorOriginUs = -1L
             var lastAcceptedUs = -1L
+            var emittedFrames = 0
 
-            while (!outputDone && outFrames.size < maxFrames) {
+            while (!outputDone && emittedFrames < maxFrames) {
                 if (!inputDone) {
                     val inBufIdx = decoder.dequeueInputBuffer(8_000L)
                     if (inBufIdx >= 0) {
@@ -132,7 +158,7 @@ object HardwareVideoFrameDecoder {
                         if (inBuf != null) {
                             val sampleSize = extractor.readSampleData(inBuf, 0)
                             val sampleTimeUs = extractor.sampleTime
-                            if (sampleSize < 0 || (sampleTimeUs > endUs + 150_000L && firstAcceptedUs >= 0L)) {
+                            if (sampleSize < 0 || (sampleTimeUs > endUs + 150_000L && anchorOriginUs >= 0L)) {
                                 decoder.queueInputBuffer(
                                     inBufIdx,
                                     0,
@@ -164,54 +190,59 @@ object HardwareVideoFrameDecoder {
                         val ptsUs = bufferInfo.presentationTimeUs
 
                         val shouldRender = bufferInfo.size > 0 &&
-                            ptsUs >= (startUs - 15_000L) &&
-                            ptsUs <= (endUs + 40_000L) &&
-                            (firstAcceptedUs < 0L || ptsUs >= nextWantedUs - 12_000L)
+                            ptsUs >= (startUs - 12_000L) &&
+                            ptsUs <= (endUs + 35_000L) &&
+                            (anchorOriginUs < 0L || ptsUs >= nextWantedUs - (stepUs / 3))
 
                         decoder.releaseOutputBuffer(outIdx, shouldRender)
 
                         if (shouldRender) {
-                            if (glSurface.awaitNewImage(600L)) {
-                                val rawBmp = glSurface.drawAndReadBitmap()
-                                val framed512 = transform512(rawBmp)
-                                if (framed512 !== rawBmp) rawBmp.recycle()
+                            if (glSurface.awaitNewImage(550L)) {
+                                glSurface.drawIntoBitmap(reusableRawBmp)
 
-                                if (firstAcceptedUs < 0L) {
-                                    firstAcceptedUs = ptsUs
+                                if (anchorOriginUs < 0L) {
+                                    // Anchor to startUs when within 250ms so A/V PTS=0 matches AudioOpusConverter 1:1!
+                                    anchorOriginUs = if (kotlin.math.abs(ptsUs - startUs) <= 250_000L) {
+                                        min(startUs, ptsUs)
+                                    } else {
+                                        ptsUs
+                                    }
                                     nextWantedUs = ptsUs + stepUs
                                 } else {
-                                    while (nextWantedUs <= ptsUs + 8_000L) {
+                                    while (nextWantedUs <= ptsUs + (stepUs / 4)) {
                                         nextWantedUs += stepUs
                                     }
                                 }
                                 lastAcceptedUs = ptsUs
-                                outFrames.add(framed512)
-                                outPtsMs.add(((ptsUs - firstAcceptedUs) / 1000L).coerceAtLeast(0L))
+                                val ptsFromStartMs = (((ptsUs - anchorOriginUs) + 500L) / 1000L)
+                                    .coerceAtLeast(0L)
+                                    .toInt()
+                                if (!onFrame(reusableRawBmp, ptsFromStartMs)) {
+                                    return null
+                                }
+                                emittedFrames++
                             }
                         }
 
-                        if (isEos || (firstAcceptedUs >= 0L && ptsUs >= endUs)) {
+                        if (isEos || (anchorOriginUs >= 0L && ptsUs >= endUs)) {
                             outputDone = true
                         }
                     }
                 }
             }
 
-            if (outFrames.size < 2) {
-                outFrames.forEach { runCatching { it.recycle() } }
-                return null
-            }
+            if (emittedFrames < 1) return null
 
-            val naturalSpanMs = if (lastAcceptedUs > firstAcceptedUs) {
-                ((lastAcceptedUs - firstAcceptedUs + stepUs) / 1000L)
+            val naturalSpanMs = if (lastAcceptedUs > anchorOriginUs && anchorOriginUs >= 0L) {
+                ((lastAcceptedUs - anchorOriginUs + stepUs) / 1000L)
             } else {
                 ((endUs - startUs) / 1000L)
-            }.coerceIn(300L, maxDurationMs)
+            }.coerceIn(250L, maxDurationMs)
 
-            DecodedStream(
-                frames = outFrames,
-                timestampsMs = outPtsMs.toLongArray(),
-                clipDurationMs = naturalSpanMs
+            StreamResult(
+                frameCount = emittedFrames,
+                clipDurationMs = naturalSpanMs,
+                sourceDurationMs = (durationUs / 1000L).coerceAtLeast(naturalSpanMs)
             )
         } catch (_: Throwable) {
             null
@@ -220,6 +251,7 @@ object HardwareVideoFrameDecoder {
             runCatching { decoder?.release() }
             runCatching { glSurface?.release() }
             runCatching { extractor.release() }
+            runCatching { reusableRawBmp?.recycle() }
         }
     }
 
@@ -231,7 +263,8 @@ object HardwareVideoFrameDecoder {
 
     /**
      * Minimal self-contained EGL14 PBuffer + OES_EGL_image_external renderer with a dedicated
-     * `HandlerThread` for `OnFrameAvailableListener` so it never blocks or depends on the main Looper.
+     * `HandlerThread` for `OnFrameAvailableListener` so it never blocks the main Looper and NEVER
+     * calls `eglTerminate` on process-shared `EGL_DEFAULT_DISPLAY`.
      */
     private class OffscreenGlSurface(
         private val width: Int,
@@ -266,7 +299,6 @@ object HardwareVideoFrameDecoder {
             .order(ByteOrder.nativeOrder())
             .asFloatBuffer()
             .apply {
-                // X, Y, U, V
                 put(
                     floatArrayOf(
                         -1f, -1f, 0f, 0f,
@@ -335,7 +367,6 @@ object HardwareVideoFrameDecoder {
         }
 
         private fun initGlShaderAndTexture() {
-            // Negating aPosition.y flips OpenGL's bottom-up origin directly into Android Bitmap's top-down layout!
             val vertexShaderSrc = """
                 uniform mat4 uSTMatrix;
                 attribute vec4 aPosition;
@@ -426,7 +457,7 @@ object HardwareVideoFrameDecoder {
             return true
         }
 
-        fun drawAndReadBitmap(): Bitmap {
+        fun drawIntoBitmap(destBitmap: Bitmap) {
             if (EGL14.eglGetCurrentContext() != eglContext) {
                 makeCurrent()
             }
@@ -452,10 +483,7 @@ object HardwareVideoFrameDecoder {
             pixelBuf.rewind()
             GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixelBuf)
             pixelBuf.rewind()
-
-            val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            bmp.copyPixelsFromBuffer(pixelBuf)
-            return bmp
+            destBitmap.copyPixelsFromBuffer(pixelBuf)
         }
 
         fun release() {
@@ -492,9 +520,7 @@ object HardwareVideoFrameDecoder {
                     )
                     if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
                     if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
-                    // IMPORTANT: NEVER call EGL14.eglTerminate(eglDisplay) on EGL_DEFAULT_DISPLAY!
-                    // EGL_DEFAULT_DISPLAY is process-global and shared with Android's RenderThread (hwui) inside WhatsApp;
-                    // terminating it kills RenderThread with EGL_BAD_DISPLAY and restarts WhatsApp!
+                    // NEVER call eglTerminate(eglDisplay) on process-shared EGL_DEFAULT_DISPLAY!
                     EGL14.eglReleaseThread()
                 }
             }

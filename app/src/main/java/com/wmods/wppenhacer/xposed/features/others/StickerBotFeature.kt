@@ -40,6 +40,8 @@ import com.wmods.wppenhacer.xposed.utils.Utils
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -1322,20 +1324,15 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             var opusFile: File? = null
             var finalWebpBytes = encoded.webpBytes
 
-            // 2. Extract synchronized Ogg/Opus 48kHz audio strictly capped to <= animation duration
+            // 2. Extract synchronized Ogg/Opus 48kHz audio (supports full 60s clips with adaptive 64/48/36 kbps VBR)
             if (effectiveWithAudio) {
                 val audioSrc = separateAudioFile ?: mediaFile
                 val isAnimatedSticker = encoded.isAnimated
-                val maxAllowedAudioMs = when {
-                    options.longSound && isAnimatedSticker -> WebpStickerEncoder.MAX_SOUND_LONG_ANIM_DURATION_MS
-                    options.longSound && !isAnimatedSticker -> WebpStickerEncoder.MAX_SOUND_LONG_STILL_DURATION_MS
-                    isAnimatedSticker -> WebpStickerEncoder.DEFAULT_SOUND_ANIM_DURATION_MS
-                    else -> WebpStickerEncoder.MAX_SOUND_STILL_DURATION_MS
-                }
-                var targetAudioMs = minOf(options.durationMs.coerceAtLeast(1000L), maxAllowedAudioMs)
-                if (isAnimatedSticker && encoded.durationMs > 250L) {
-                    // Sound MUST NEVER exceed animated WebP duration or WhatsApp refuses playback
-                    targetAudioMs = minOf(targetAudioMs, (encoded.durationMs - 30L).coerceAtLeast(200L))
+                val maxAllowedAudioMs = WebpStickerEncoder.MAX_SOUND_LONG_ANIM_DURATION_MS
+                var targetAudioMs = minOf(options.durationMs.coerceAtLeast(500L), maxAllowedAudioMs)
+                if (isAnimatedSticker && encoded.durationMs > 250L && separateAudioFile == null) {
+                    // Match exact video clip duration (up to 60s) for 1:1 A/V synchronization
+                    targetAudioMs = minOf(targetAudioMs, encoded.durationMs.coerceAtLeast(300L))
                 }
                 val autoLoudest = separateAudioFile != null && options.startMs <= 0L
 
@@ -3382,31 +3379,95 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             }
 
             StickerBotConsole.emitFromXposed(Utils.application, "Baixando e descriptografando mídia do servidor do WhatsApp...")
-            val client = OkHttpClient.Builder()
-                .connectTimeout(15, TimeUnit.SECONDS)
-                .readTimeout(60, TimeUnit.SECONDS)
-                .build()
-            val encBytes = client.newCall(Request.Builder().url(finalUrl).build()).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching null
-                resp.body.bytes()
+            val outDir = File(Utils.application.cacheDir, "sticker_bot").apply { mkdirs() }
+            val tsNow = System.currentTimeMillis()
+            // Clean up any stale temporary download/sticker files older than 10 minutes
+            runCatching {
+                outDir.listFiles()?.forEach { f ->
+                    if ((f.name.startsWith("hist_") || f.name.startsWith("enc_") || f.name.startsWith("sticker_")) &&
+                        tsNow - f.lastModified() > 600_000L
+                    ) {
+                        f.delete()
+                    }
+                }
             }
 
-            if (encBytes.size <= 26 || encBytes.size > MAX_INPUT_FILE_BYTES + 8192) return@runCatching null
+            val tempEncFile = File(outDir, "enc_${rowId}_$tsNow.bin")
+            val outFile = File(outDir, "hist_${rowId}_$tsNow.$ext")
+            try {
+                val client = OkHttpClient.Builder()
+                    .connectTimeout(15, TimeUnit.SECONDS)
+                    .readTimeout(60, TimeUnit.SECONDS)
+                    .build()
 
-            val derived = HKDF.createFor(3).deriveSecrets(
-                keyBytes,
-                hkdfInfo.toByteArray(Charsets.UTF_8),
-                112
-            )
-            val iv = derived.copyOfRange(0, 16)
-            val cipherKey = derived.copyOfRange(16, 48)
-            val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(cipherKey, "AES"), IvParameterSpec(iv))
-            val plainBytes = cipher.doFinal(encBytes, 0, encBytes.size - 10)
+                val downloadedOk = client.newCall(Request.Builder().url(finalUrl).build()).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use false
+                    val bodyStream = resp.body.byteStream()
+                    FileOutputStream(tempEncFile).use { fos ->
+                        val ioBuf = ByteArray(16 * 1024)
+                        var total = 0L
+                        while (true) {
+                            val r = bodyStream.read(ioBuf)
+                            if (r < 0) break
+                            total += r
+                            if (total > MAX_INPUT_FILE_BYTES + 16_384L) return@use false
+                            fos.write(ioBuf, 0, r)
+                        }
+                        total > 26L
+                    }
+                }
+                if (!downloadedOk || !tempEncFile.exists()) {
+                    outFile.delete()
+                    return@runCatching null
+                }
 
-            val outDir = File(Utils.application.cacheDir, "sticker_bot").apply { mkdirs() }
-            File(outDir, "hist_${rowId}_${System.currentTimeMillis()}.$ext").apply {
-                writeBytes(plainBytes)
+                // Exclude trailing 10-byte WhatsApp HMAC-SHA256 MAC and stream AES-CBC decryption with 16 KB buffer
+                // (~32 KB Java heap instead of 128 MB ByteArray allocations inside com.whatsapp!)
+                val cipherPayloadBytes = tempEncFile.length() - 10L
+                if (cipherPayloadBytes <= 16L || (cipherPayloadBytes % 16L) != 0L) {
+                    outFile.delete()
+                    return@runCatching null
+                }
+
+                val derived = HKDF.createFor(3).deriveSecrets(
+                    keyBytes,
+                    hkdfInfo.toByteArray(Charsets.UTF_8),
+                    112
+                )
+                val iv = derived.copyOfRange(0, 16)
+                val cipherKey = derived.copyOfRange(16, 48)
+                val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+                cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(cipherKey, "AES"), IvParameterSpec(iv))
+
+                FileInputStream(tempEncFile).use { fis ->
+                    FileOutputStream(outFile).use { fos ->
+                        val inBuf = ByteArray(16 * 1024)
+                        var remaining = cipherPayloadBytes
+                        while (remaining > 0L) {
+                            val want = minOf(inBuf.size.toLong(), remaining).toInt()
+                            val n = fis.read(inBuf, 0, want)
+                            if (n <= 0) break
+                            remaining -= n
+                            val decChunk = cipher.update(inBuf, 0, n)
+                            if (decChunk != null && decChunk.isNotEmpty()) {
+                                fos.write(decChunk)
+                            }
+                        }
+                        if (remaining != 0L) {
+                            throw IllegalStateException("Truncated encrypted media stream")
+                        }
+                        val tail = cipher.doFinal()
+                        if (tail != null && tail.isNotEmpty()) {
+                            fos.write(tail)
+                        }
+                    }
+                }
+                outFile.takeIf { it.exists() && it.length() > 0L }
+            } catch (e: Throwable) {
+                outFile.delete()
+                null
+            } finally {
+                tempEncFile.delete()
             }
         }.getOrNull()
     }
@@ -3485,6 +3546,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         var stillFromVideo = false
         var longSound = false
         var separateAudio = false
+        var compactMode = false
         var captionColor: Int? = null
 
         var i = 0
@@ -3499,9 +3561,11 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 fitMode = MODE_ALIASES[norm]
             } else if (captionColor == null && CAPTION_COLORS.containsKey(norm)) {
                 captionColor = CAPTION_COLORS[norm]
+            } else if (norm in COMPACT_FLAGS && !compactMode) {
+                compactMode = true
             } else if (isSoundCmd && norm in STILL_FLAGS && !stillFromVideo) {
                 stillFromVideo = true
-            } else if (isSoundCmd && norm in LONG_FLAGS && !longSound) {
+            } else if (norm in LONG_FLAGS && !longSound) {
                 longSound = true
             } else if (isSoundCmd && norm in SEPARATE_FLAGS && !separateAudio) {
                 separateAudio = true
@@ -3522,21 +3586,12 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         }
 
         val caption = tokens.subList(i, tokens.size).joinToString(" ")
-        val animated = isVideo && !stillFromVideo
         val defaultDur = when {
-            !isSoundCmd -> WebpStickerEncoder.DEFAULT_ANIM_DURATION_MS
-            animated && longSound -> WebpStickerEncoder.MAX_SOUND_LONG_ANIM_DURATION_MS
-            !animated && longSound -> WebpStickerEncoder.MAX_SOUND_LONG_STILL_DURATION_MS
-            animated -> WebpStickerEncoder.DEFAULT_SOUND_ANIM_DURATION_MS
-            else -> WebpStickerEncoder.MAX_SOUND_STILL_DURATION_MS
+            isSoundCmd -> WebpStickerEncoder.DEFAULT_SOUND_ANIM_DURATION_MS // 60s full clip by default!
+            longSound -> WebpStickerEncoder.MAX_ANIM_DURATION_MS // /fig longo -> up to 60s
+            else -> WebpStickerEncoder.DEFAULT_ANIM_DURATION_MS // /fig default -> 10s
         }
-        val maxDur = when {
-            !isSoundCmd -> WebpStickerEncoder.MAX_ANIM_DURATION_MS
-            animated && longSound -> WebpStickerEncoder.MAX_SOUND_LONG_ANIM_DURATION_MS
-            !animated && longSound -> WebpStickerEncoder.MAX_SOUND_LONG_STILL_DURATION_MS
-            animated -> WebpStickerEncoder.DEFAULT_SOUND_ANIM_DURATION_MS
-            else -> WebpStickerEncoder.MAX_SOUND_STILL_DURATION_MS
-        }
+        val maxDur = WebpStickerEncoder.MAX_ANIM_DURATION_MS // 60_000L (60s)
 
         return WebpStickerEncoder.StickerOptions(
             fitMode = fitMode ?: WebpStickerEncoder.FitMode.CROP,
@@ -3547,7 +3602,8 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             longSound = longSound,
             separateAudio = separateAudio,
             caption = caption,
-            captionColor = captionColor ?: Color.WHITE
+            captionColor = captionColor ?: Color.WHITE,
+            highQuality = !compactMode
         )
     }
 
@@ -3628,6 +3684,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         private val STILL_FLAGS = setOf("parada", "parado", "estatica")
         private val LONG_FLAGS = setOf("longo", "longa", "estendido", "estendida")
         private val SEPARATE_FLAGS = setOf("separado", "separados", "voz")
+        private val COMPACT_FLAGS = setOf("500kb", "compacto", "compacta", "leve")
 
         private val CAPTION_COLORS = mapOf(
             "branco" to Color.parseColor("#FFFFFF"),
@@ -3644,26 +3701,27 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         )
 
         private val LIMITS_MESSAGE = """
-            🤖 *WA-NI-ULTRA — Comandos e Limites*
+            🤖 *WA-NI-ULTRA — Comandos e Limites HD*
             
             🖼️ */fig* ou */s* — Figurinha de Foto, Vídeo sem som, GIF ou Álbum
             • Envie na legenda ou respondendo (marcando) a mídia/álbum.
             • Modos opcionais: _cortar_ (padrão 512×512), _inteiro_ (sem cortar), _esticar_, _redondo_
-            • Trecho opcional: _/s 2-7_ (do 2s ao 7s) ou _/fig 5s_
+            • Trecho opcional: _/s 2-15_ (do 2s ao 15s), _/fig 25s_ ou _/fig longo_ (até 60s)
             • Legenda opcional: _/s redondo amarelo bom dia_
             
-            🔊 */figsom* ou */ss* — Exclusivo para Vídeos com Som
+            🔊 */figsom* ou */ss* — Exclusivo para Vídeos com Som (Qualidade Ultra 1 MB · até 60s)
             • Envie ou responda (marque) um *vídeo com áudio* ou *álbum de vídeos* usando */figsom* ou */ss*.
-            • Opções: _/ss 2-10_, _/ss parada_ (quadro do vídeo vira fig parada com até 10s de som), _/ss longo_ (até 15s animada / 20s parada).
+            • Converte o vídeo inteiro automaticamente até *60 segundos* (até *30 FPS* via *libwebp 1.5* + filtro *3D denoise* + áudio *Opus 48 kHz* sincronizado).
+            • Opções: _/ss 5-35_ (recorte de tempo), _/ss parada_ (quadro estático + até 60s de som), _/ss 500kb_ (modo compacto 500 KB).
             • Dica rápida: segure em cima de qualquer mídia (ou álbum) para usar os botões *Figurinha* e *Fig. c/ Som*!
             
             ⚡ *Modo Sob Demanda (0% Bateria em Repouso):*
-            • O motor só desperta quando um comando é usado no chat e hiberna automaticamente após 90s sem uso.
+            • O motor só desperta quando um comando é usado no chat e hiberna automaticamente após o envio.
             
-            📏 */limites* — Limites Reais do WhatsApp:
-            • *Foto (estática):* recorte 512×512 px · máx. *100 KB*
-            • *Vídeo / GIF (.webp animado):* recorte 512×512 px · até *10s* (GPU 15–18 FPS) · máx. *500 KB* (entrada até *64 MB*)
-            • *Áudio embutido (.opus separado do WebP):* Ogg/Opus 48 kHz 64 kbps VBR · limite próprio de *256 KB*
+            📏 */limites* — Limites Reais HD do Motor:
+            • *Foto (estática):* 512×512 px · máx. *100 KB*
+            • *Vídeo / GIF (.webp animado HD):* 512×512 px · até *60s* (até *30 FPS*, *libwebp 1.5*) · máx. *1 MB* (entrada até *64 MB*)
+            • *Áudio embutido (.opus 48 kHz VBR):* sincronia sample-accurate até *60s* (64/48/36 kbps adaptativo · limite próprio de *256 KB*)
         """.trimIndent()
     }
 }

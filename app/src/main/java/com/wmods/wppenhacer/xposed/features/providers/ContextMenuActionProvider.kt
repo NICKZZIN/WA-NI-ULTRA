@@ -121,7 +121,12 @@ class ContextMenuActionProvider(
             }.hookAll {
                 before {
                     if (!hasAnyProviders()) return@before
+                    val feedbackConstant = args.firstOrNull() as? Int
+                    if (feedbackConstant != null && feedbackConstant != android.view.HapticFeedbackConstants.LONG_PRESS) {
+                        return@before
+                    }
                     val v = instance as? View ?: return@before
+                    if (v is android.widget.EditText) return@before
                     val extracted = extractFMessagesFromViewHierarchy(v)
                     if (extracted.isNotEmpty()) {
                         lastLongClickTimeMs = SystemClock.uptimeMillis()
@@ -177,6 +182,18 @@ class ContextMenuActionProvider(
             }.hookAll {
                 after {
                     handlePopupShown(instance as? PopupWindow, args)
+                }
+            }
+            PopupWindow::class.java.resolve().method {
+                name = "dismiss"
+            }.hookAll {
+                after {
+                    val pw = instance as? PopupWindow
+                    if (pw != null) {
+                        runCatching { ReflectionUtils.setAdditionalInstanceField(pw, FIELD_POPUP_FMESSAGES, null) }
+                    }
+                    lastLongClickMessages = emptyList()
+                    lastLongClickViewRef = null
                 }
             }
         }.onFailure { logDebug(it) }

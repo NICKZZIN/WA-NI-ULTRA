@@ -1,7 +1,16 @@
-[WA-NI-ULTRA 1.8.5]
+[WA-NI-ULTRA 1.8.6]
 
-[FIXED & IMPROVED]
-* Fixed WhatsApp Restart/Crash When Creating Stickers:
-  - Removed `EGL14.eglTerminate(eglDisplay)` on process-shared `EGL_DEFAULT_DISPLAY` in `HardwareVideoFrameDecoder.kt` (which killed WhatsApp's `RenderThread` with `EGL_BAD_DISPLAY`)
-  - Removed leftover Xposed sticker UI view injection & global protobuf hooks in `SoundStickerEngine.kt` so WhatsApp's native Sound Sticker bubble (`🔊`) renders 100% untouched
-* Hardened Android 14/15/16 On-Demand Wake (`HookProvider` + `ServiceCompat.startForeground`) and official Baileys `sendMessage` + `134->1->26->26` Sound Sticker delivery with `/fig`, `/s`, `/figsom`, and `/ss`
+[ADDED & IMPROVED]
+* Upgraded Animated & Sound Sticker Engine to Nickzzap / ZapFast Ultra HD Level:
+  - Vendored native C `libwebp 1.5.0` + `libwebpmux` (`WebPAnimEncoder`) with ARM NEON SIMD and `hqdn3d`-equivalent spatial-temporal 3D camera denoising (`WebpNativeBridge.cpp`)
+  - Raised animated sticker payload limit from `500 KB` to WhatsApp's true `1 MB` High-Quality budget (`990 KB` WebP payload + `256 KB` Opus 48 kHz VBR audio)
+  - Raised video & sound-sticker duration up to full `60 seconds` (`1 minute`) with 22 monotonic quality tiers (`up to 30 FPS @ 512x512`) selected via fast binary search
+  - Anchored video (`HardwareVideoFrameDecoder`) and 48 kHz Opus (`AudioOpusConverter`) timestamps to `PTS - STARTPTS` with adaptive 64/48/36 kbps VBR for 1:1 A/V sync up to 60s
+
+[FIXED]
+* Eliminated `OutOfMemoryError` (`256 MB` Java heap growth limit) inside `com.whatsapp`:
+  - Replaced `List<Bitmap>` RAM accumulation with single-Bitmap GPU streaming (`~2 MB` flat Java heap even for 60s @ 30 FPS)
+  - Replaced full-track PCM heap buffering in `AudioOpusConverter` with 32 KB packet-by-packet native streaming
+  - Replaced in-memory `resp.body.bytes()` + `cipher.doFinal` (128 MB spike) in `StickerBotFeature.downloadAndDecryptFromTable` with 16 KB streaming disk decryption
+  - Replaced multi-MB `JSONObject` Base64 string duplication in `SoundBotClient` with chunked 24 KB Base64 socket streaming (preserving 100% identical Baileys delivery wire format)
+  - Cleared static `lastLongClickMessages` album references on `PopupWindow.dismiss()` in `ContextMenuActionProvider`

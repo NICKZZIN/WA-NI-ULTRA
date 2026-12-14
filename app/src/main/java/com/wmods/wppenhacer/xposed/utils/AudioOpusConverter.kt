@@ -13,6 +13,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.ShortBuffer
 import java.util.zip.ZipFile
+import kotlin.math.max
 import kotlin.math.min
 
 object AudioOpusConverter {
@@ -34,15 +35,14 @@ object AudioOpusConverter {
     }
 
     /**
-     * Loads `libaudio_opus_converter.so` reliably both inside `com.wmods.wppenhacer` and
-     * inside `com.whatsapp` / `com.whatsapp.w4b` when injected via LSPosed / YukiHookAPI.
+     * Loads `libaudio_opus_converter.so` (which includes `libopusenc` + `libwebp 1.5.0`)
+     * reliably both inside `com.wmods.wppenhacer` and inside `com.whatsapp` / `com.whatsapp.w4b`.
      */
     @JvmStatic
     @Synchronized
     fun ensureNativeLoaded(): Boolean {
         if (nativeLoaded) return true
 
-        // Stage 1: Standard System.loadLibrary (succeeds inside WA-NI-ULTRA app process)
         try {
             System.loadLibrary("audio_opus_converter")
             nativeLoaded = true
@@ -54,7 +54,6 @@ object AudioOpusConverter {
 
         val moduleInfo = runCatching { FeatureLoader.moduleContext.applicationInfo }.getOrNull()
         if (moduleInfo != null) {
-            // Stage 2: Load from extracted module nativeLibraryDir
             val nativeDir = moduleInfo.nativeLibraryDir
             if (!nativeDir.isNullOrEmpty()) {
                 val soFile = File(nativeDir, "libaudio_opus_converter.so")
@@ -70,7 +69,6 @@ object AudioOpusConverter {
                 }
             }
 
-            // Stage 3: Load directly from uncompressed APK entry via Bionic linker (!/lib/<abi>/...)
             val sourceApk = moduleInfo.sourceDir
             if (!sourceApk.isNullOrEmpty()) {
                 for (abi in Build.SUPPORTED_ABIS) {
@@ -84,7 +82,6 @@ object AudioOpusConverter {
                 }
             }
 
-            // Stage 4: Extract from module APK zip into host codeCacheDir as read-only (Android 14+ W^X compliant)
             val hostApp = runCatching { Utils.application }.getOrNull()
             if (!sourceApk.isNullOrEmpty() && hostApp != null) {
                 try {
@@ -128,7 +125,8 @@ object AudioOpusConverter {
     private external fun nativeInitOpusEncoder(
         outputPath: String,
         sampleRate: Int,
-        channels: Int
+        channels: Int,
+        bitrateBps: Int
     ): Long
 
     @JvmStatic
@@ -137,11 +135,16 @@ object AudioOpusConverter {
     @JvmStatic
     private external fun nativeCloseOpusEncoder(handle: Long)
 
+    /**
+     * Converts & trims the audio track of [filePath] into a 48 kHz mono Ogg/Opus file up to 60s
+     * using zero-accumulation PCM streaming (<32 KB Java heap even for 60s tracks!) and sub-packet
+     * microsecond start alignment (`asetpts=PTS-STARTPTS`) matching nickzzap/zapfast.
+     */
     @JvmStatic
     @JvmOverloads
     fun convert(
         filePath: String,
-        maxDurationUs: Long = Long.MAX_VALUE,
+        maxDurationUs: Long = 60_000_000L,
         outputDir: File? = null,
         startUs: Long = 0L,
         autoFindLoudest: Boolean = false
@@ -155,7 +158,6 @@ object AudioOpusConverter {
         val targetDir = outputDir?.apply { mkdirs() } ?: srcFile.parentFile
         val outFile = File(targetDir, "voice_note_${System.currentTimeMillis()}.opus")
 
-        // Fast-path: if input is already a valid Ogg/Opus voice note within duration & no trim requested
         if (startUs <= 0L && !autoFindLoudest && isAlreadyShortOggOpus(srcFile, maxDurationUs)) {
             return runCatching {
                 srcFile.copyTo(outFile, overwrite = true)
@@ -174,6 +176,14 @@ object AudioOpusConverter {
             startUs.coerceAtLeast(0L)
         }
 
+        // Adaptive VBR bitrate matching nickzzap/zapfast: 64 kbps (<=15.5s), 48 kbps (15.5..40s), 36 kbps (40..60s)
+        val durationSec = if (maxDurationUs >= Long.MAX_VALUE / 2) 15.0 else (maxDurationUs / 1_000_000.0)
+        val bitrateBps = when {
+            durationSec <= 15.5 -> 64_000
+            durationSec <= 40.0 -> 48_000
+            else -> 36_000
+        }
+
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
         var encoderHandle: Long = 0
@@ -188,7 +198,8 @@ object AudioOpusConverter {
 
             extractor.selectTrack(audioTrack)
             if (effectiveStartUs > 0L) {
-                extractor.seekTo(effectiveStartUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                // Seek 200ms earlier (`-ss fast`) so AAC MDCT overlap-add window is primed at exact `effectiveStartUs` (`-ss fine`)
+                extractor.seekTo((effectiveStartUs - 200_000L).coerceAtLeast(0L), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             }
             val inputFormat = extractor.getTrackFormat(audioTrack)
             val inputMime = inputFormat.getString(MediaFormat.KEY_MIME)
@@ -198,13 +209,23 @@ object AudioOpusConverter {
             decoder.configure(inputFormat, null, null, 0)
             decoder.start()
 
-            encoderHandle =
-                nativeInitOpusEncoder(outFile.absolutePath, OPUS_SAMPLE_RATE, OPUS_CHANNEL_COUNT)
+            encoderHandle = nativeInitOpusEncoder(
+                outFile.absolutePath,
+                OPUS_SAMPLE_RATE,
+                OPUS_CHANNEL_COUNT,
+                bitrateBps
+            )
             if (encoderHandle == 0L) {
                 throw IOException("Falha ao iniciar libopusenc em ${outFile.absolutePath}")
             }
 
-            val writtenBytes = transcode(extractor, decoder, encoderHandle, effectiveStartUs, maxDurationUs)
+            val writtenBytes = transcodeStreaming(
+                extractor = extractor,
+                decoder = decoder,
+                encoderHandle = encoderHandle,
+                startUs = effectiveStartUs,
+                maxDurationUs = maxDurationUs
+            )
             nativeCloseOpusEncoder(encoderHandle)
             encoderHandle = 0L
 
@@ -221,25 +242,16 @@ object AudioOpusConverter {
             if (outFile.exists()) outFile.delete()
             return null
         } finally {
-            try {
-                decoder?.stop()
-                decoder?.release()
-            } catch (_: Exception) {
-            }
-            try {
-                extractor.release()
-            } catch (_: Exception) {
-            }
-            try {
-                if (encoderHandle != 0L) nativeCloseOpusEncoder(encoderHandle)
-            } catch (_: Exception) {
-            }
+            runCatching { decoder?.stop() }
+            runCatching { decoder?.release() }
+            runCatching { extractor.release() }
+            runCatching { if (encoderHandle != 0L) nativeCloseOpusEncoder(encoderHandle) }
         }
     }
 
     /**
      * Reads exact duration in seconds of an Ogg/Opus buffer from its final `OggS` granule position
-     * minus `OpusHead` pre-skip at 48 kHz (same formula as kuebot's `oggOpusSeconds`).
+     * minus `OpusHead` pre-skip at 48 kHz.
      */
     @JvmStatic
     fun readOggOpusSeconds(oggBytes: ByteArray): Double {
@@ -253,16 +265,19 @@ object AudioOpusConverter {
         val lastOgg = lastIndexOfAscii(oggBytes, "OggS")
         if (lastOgg < 0 || lastOgg + 14 > oggBytes.size) return 0.0
         val granule = ByteBuffer.wrap(oggBytes, lastOgg + 6, 8).order(ByteOrder.LITTLE_ENDIAN).long
+        if (granule < 0L) return 0.0
         return ((granule - preSkip).coerceAtLeast(0L)).toDouble() / 48_000.0
     }
 
     private fun isAlreadyShortOggOpus(file: File, maxDurationUs: Long): Boolean {
-        if (file.length() > 240_000L || file.length() < 120L) return false
+        if (file.length() > 480_000L || file.length() < 120L) return false
         return runCatching {
-            val bytes = file.readBytes()
-            if (indexOfAscii(bytes, "OggS") != 0 || indexOfAscii(bytes, "OpusHead") < 0) {
+            val header = ByteArray(min(file.length().toInt(), 8192))
+            FileInputStream(file).use { it.read(header) }
+            if (indexOfAscii(header, "OggS") != 0 || indexOfAscii(header, "OpusHead") < 0) {
                 return@runCatching false
             }
+            val bytes = file.readBytes()
             val secs = readOggOpusSeconds(bytes)
             secs > 0.15 && (secs * 1_000_000.0) <= maxDurationUs.toDouble() + 150_000.0
         }.getOrDefault(false)
@@ -321,10 +336,10 @@ object AudioOpusConverter {
             }
             if (totalDurationUs <= windowDurationUs || totalDurationUs <= 0L) return 0L
 
-            val sampleBuf = ByteBuffer.allocate(64 * 1024)
+            val sampleBuf = ByteBuffer.allocate(32 * 1024)
             val timesUs = ArrayList<Long>(512)
             val energies = ArrayList<Double>(512)
-            val maxScanUs = min(totalDurationUs, 120_000_000L)
+            val maxScanUs = min(totalDurationUs, 180_000_000L)
 
             while (true) {
                 val size = extractor.readSampleData(sampleBuf, 0)
@@ -366,7 +381,11 @@ object AudioOpusConverter {
         }
     }
 
-    private fun transcode(
+    /**
+     * Streams decoded PCM directly into `libopusenc` packet-by-packet with ZERO full-track Java heap allocation
+     * and exact sub-packet trimming at [startUs] (`asetpts=PTS-STARTPTS`).
+     */
+    private fun transcodeStreaming(
         extractor: MediaExtractor,
         decoder: MediaCodec,
         encoderHandle: Long,
@@ -378,15 +397,13 @@ object AudioOpusConverter {
         var decoderDone = false
         var inputSampleRate = OPUS_SAMPLE_RATE
         var inputChannels = 1
-        var firstPtsUs = -1L
-        var paddedLeadingSilence = false
-        val endLimitUs = if (maxDurationUs >= Long.MAX_VALUE / 2) Long.MAX_VALUE else maxDurationUs
-        val maxPcmBytes = if (endLimitUs < Long.MAX_VALUE) {
-            (((endLimitUs * OPUS_SAMPLE_RATE) / 1_000_000L).toInt().coerceAtLeast(1)) * 2
-        } else {
-            Int.MAX_VALUE
-        }
-        val pcmChunks = ArrayList<ByteArray>()
+        var checkedLeadingGap = false
+
+        val endLimitUs = if (maxDurationUs >= Long.MAX_VALUE / 2) 60_000_000L else maxDurationUs
+        val maxEndPtsUs = startUs + endLimitUs
+        val maxPcmBytes = (((endLimitUs * OPUS_SAMPLE_RATE) / 1_000_000L).toInt().coerceAtLeast(1)) * 2
+        val fadeSamples = (OPUS_SAMPLE_RATE * 12) / 1000 // 12ms smooth fade-in & fade-out
+
         var totalPcmBytes = 0
 
         while (!decoderDone) {
@@ -396,11 +413,7 @@ object AudioOpusConverter {
                     val inBuf = decoder.getInputBuffer(inIdx)
                     val sampleSize = inBuf?.let { extractor.readSampleData(it, 0) } ?: -1
                     val pts = extractor.sampleTime
-                    if (firstPtsUs < 0L && pts >= 0L) {
-                        firstPtsUs = maxOf(startUs, pts)
-                    }
-                    val elapsedUs = if (firstPtsUs >= 0L && pts >= firstPtsUs) pts - firstPtsUs else 0L
-                    if (sampleSize < 0 || elapsedUs > endLimitUs) {
+                    if (sampleSize < 0 || (pts > maxEndPtsUs + 250_000L)) {
                         decoder.queueInputBuffer(
                             inIdx,
                             0,
@@ -410,7 +423,7 @@ object AudioOpusConverter {
                         )
                         extractorDone = true
                     } else {
-                        decoder.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
+                        decoder.queueInputBuffer(inIdx, 0, sampleSize, pts.coerceAtLeast(0L), 0)
                         extractor.advance()
                     }
                 }
@@ -427,29 +440,61 @@ object AudioOpusConverter {
                 val pcmBuf = decoder.getOutputBuffer(outIdx)
                 val eos = (decoderInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
 
-                if (decoderInfo.size > 0 && pcmBuf != null && decoderInfo.presentationTimeUs >= startUs) {
-                    // Pad AAC edit-list / start gap with silence from PTS=0 (prevents WhatsApp "Couldn't play sticker sound")
-                    if (!paddedLeadingSilence) {
-                        paddedLeadingSilence = true
-                        val gapUs = decoderInfo.presentationTimeUs - startUs
-                        if (gapUs in 20_000L..500_000L) {
-                            val padBytes = (((gapUs * OPUS_SAMPLE_RATE) / 1_000_000L).toInt()) * 2
-                            if (padBytes > 0) {
-                                pcmChunks.add(ByteArray(padBytes))
-                                totalPcmBytes += padBytes
-                            }
-                        }
-                    }
-
+                if (decoderInfo.size > 0 && pcmBuf != null) {
                     pcmBuf.position(decoderInfo.offset)
                     pcmBuf.limit(decoderInfo.offset + decoderInfo.size)
 
                     val resampled = resampleAndDownmix(pcmBuf, inputSampleRate, inputChannels)
-                    if (resampled.isNotEmpty() && totalPcmBytes < maxPcmBytes) {
-                        val take = min(resampled.size, maxPcmBytes - totalPcmBytes) and 0x7FFFFFFE
-                        if (take > 0) {
-                            pcmChunks.add(if (take == resampled.size) resampled else resampled.copyOf(take))
-                            totalPcmBytes += take
+                    if (resampled.isNotEmpty()) {
+                        val packetSamples48k = resampled.size / 2
+                        val packetDurUs = (packetSamples48k.toLong() * 1_000_000L) / OPUS_SAMPLE_RATE
+                        val pktStartUs = decoderInfo.presentationTimeUs
+                        val pktEndUs = pktStartUs + packetDurUs
+
+                        if (pktEndUs > startUs && totalPcmBytes < maxPcmBytes) {
+                            // Sub-packet trim if this packet starts before startUs (`asetpts=PTS-STARTPTS`)
+                            var byteOffset = 0
+                            if (pktStartUs < startUs) {
+                                val skipSamples = (((startUs - pktStartUs) * OPUS_SAMPLE_RATE) / 1_000_000L)
+                                    .toInt()
+                                    .coerceIn(0, packetSamples48k)
+                                byteOffset = skipSamples * 2
+                            } else if (!checkedLeadingGap) {
+                                checkedLeadingGap = true
+                                val gapUs = pktStartUs - startUs
+                                if (gapUs in 20_000L..400_000L) {
+                                    val padBytes = ((((gapUs * OPUS_SAMPLE_RATE) / 1_000_000L).toInt()) * 2)
+                                        .coerceAtMost(maxPcmBytes - totalPcmBytes) and 0x7FFFFFFE
+                                    if (padBytes > 0) {
+                                        val silence = ByteArray(padBytes)
+                                        nativeEncodeOpus(encoderHandle, silence, padBytes)
+                                        totalPcmBytes += padBytes
+                                    }
+                                }
+                            }
+                            checkedLeadingGap = true
+
+                            val available = resampled.size - byteOffset
+                            val take = min(available, maxPcmBytes - totalPcmBytes) and 0x7FFFFFFE
+                            if (take > 0) {
+                                val slice = if (byteOffset == 0 && take == resampled.size) {
+                                    resampled
+                                } else {
+                                    resampled.copyOfRange(byteOffset, byteOffset + take)
+                                }
+
+                                // Smooth 12ms fade-in at stream start & 12ms fade-out near maxPcmBytes
+                                applyStreamingEdgeFade(
+                                    chunk = slice,
+                                    chunkLenBytes = take,
+                                    streamSampleOffset = totalPcmBytes / 2,
+                                    maxStreamSamples = maxPcmBytes / 2,
+                                    fadeSamples = fadeSamples
+                                )
+
+                                nativeEncodeOpus(encoderHandle, slice, take)
+                                totalPcmBytes += take
+                            }
                         }
                     }
                 }
@@ -459,37 +504,36 @@ object AudioOpusConverter {
             }
         }
 
-        if (totalPcmBytes > 0) {
-            val allPcm = ByteArray(totalPcmBytes)
-            var pos = 0
-            for (chunk in pcmChunks) {
-                System.arraycopy(chunk, 0, allPcm, pos, chunk.size)
-                pos += chunk.size
-            }
-            applyEdgeFade15ms(allPcm)
-            nativeEncodeOpus(encoderHandle, allPcm, allPcm.size)
-        }
         return totalPcmBytes
     }
 
-    private fun applyEdgeFade15ms(pcmBytes: ByteArray) {
-        val totalSamples = pcmBytes.size / 2
-        val fadeSamples = min(totalSamples / 2, (OPUS_SAMPLE_RATE * 15) / 1000)
+    private fun applyStreamingEdgeFade(
+        chunk: ByteArray,
+        chunkLenBytes: Int,
+        streamSampleOffset: Int,
+        maxStreamSamples: Int,
+        fadeSamples: Int
+    ) {
         if (fadeSamples <= 1) return
-        for (i in 0 until fadeSamples) {
-            val factor = i.toFloat() / fadeSamples.toFloat()
-            val inOffset = i * 2
-            val inSample = ((pcmBytes[inOffset + 1].toInt() shl 8) or (pcmBytes[inOffset].toInt() and 0xFF)).toShort()
-            val fadedIn = (inSample * factor).toInt().toShort()
-            pcmBytes[inOffset] = (fadedIn.toInt() and 0xFF).toByte()
-            pcmBytes[inOffset + 1] = ((fadedIn.toInt() shr 8) and 0xFF).toByte()
-
-            val outIdx = totalSamples - 1 - i
-            val outOffset = outIdx * 2
-            val outSample = ((pcmBytes[outOffset + 1].toInt() shl 8) or (pcmBytes[outOffset].toInt() and 0xFF)).toShort()
-            val fadedOut = (outSample * factor).toInt().toShort()
-            pcmBytes[outOffset] = (fadedOut.toInt() and 0xFF).toByte()
-            pcmBytes[outOffset + 1] = ((fadedOut.toInt() shr 8) and 0xFF).toByte()
+        val count = chunkLenBytes / 2
+        val fadeOutStart = max(fadeSamples, maxStreamSamples - fadeSamples)
+        if (streamSampleOffset >= fadeSamples && streamSampleOffset + count <= fadeOutStart) {
+            return
+        }
+        for (i in 0 until count) {
+            val globalIdx = streamSampleOffset + i
+            val factor = when {
+                globalIdx < fadeSamples -> globalIdx.toFloat() / fadeSamples.toFloat()
+                globalIdx >= fadeOutStart -> ((maxStreamSamples - 1 - globalIdx).coerceAtLeast(0)).toFloat() / fadeSamples.toFloat()
+                else -> 1.0f
+            }
+            if (factor < 0.999f) {
+                val off = i * 2
+                val s = ((chunk[off + 1].toInt() shl 8) or (chunk[off].toInt() and 0xFF)).toShort()
+                val faded = (s * factor).toInt().toShort()
+                chunk[off] = (faded.toInt() and 0xFF).toByte()
+                chunk[off + 1] = ((faded.toInt() shr 8) and 0xFF).toByte()
+            }
         }
     }
 
@@ -501,10 +545,9 @@ object AudioOpusConverter {
         pcmBuf.order(ByteOrder.LITTLE_ENDIAN)
         val shortBuf = pcmBuf.asShortBuffer()
         val numInputFrames = shortBuf.remaining() / inChannels
-
-        val outSampleRate = OPUS_SAMPLE_RATE
         if (numInputFrames <= 0) return ByteArray(0)
 
+        val outSampleRate = OPUS_SAMPLE_RATE
         val numOutputFrames = (numInputFrames.toLong() * outSampleRate / inSampleRate).toInt()
         val outBytes = ByteArray(numOutputFrames * 2)
 
@@ -518,7 +561,6 @@ object AudioOpusConverter {
             val s2 = getMonoSample(shortBuf, inIdx2, inChannels)
 
             var interpolated = s1 + frac * (s2 - s1)
-
             if (interpolated > 32767.0f) interpolated = 32767.0f
             if (interpolated < -32768.0f) interpolated = -32768.0f
 

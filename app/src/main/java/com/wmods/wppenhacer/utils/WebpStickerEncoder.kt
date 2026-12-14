@@ -8,7 +8,7 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Movie
 import android.graphics.Paint
-import android.graphics.RectF
+import android.graphics.PorterDuff
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.media.ExifInterface
@@ -29,50 +29,76 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Pure Kotlin + Android SDK WebP static & animated sticker encoder (512x512)
- * with WhatsApp EXIF (0x5741) pack/author/sound-sha256 metadata injection,
- * 4 framing modes (cortar, inteiro/ajustar, esticar, redondo), time range trimming,
- * and meme caption rendering (inspired by kuebot & whatsapp-figurinhas-com-som).
+ * High-quality 512x512 static & animated WebP sticker encoder powered by native C `libwebp 1.5.0`
+ * (`WebPEncode` + `WebPAnimEncoder` + ARM NEON + `hqdn3d`-style spatial-temporal 3D denoising),
+ * streaming frames one-by-one with a single reusable `Bitmap` (~2 MB flat Java heap even for 60s @ 30 FPS),
+ * binary-searching 22 monotonic quality tiers within WhatsApp's true 1 MB (`990 KB` payload) animated
+ * sticker budget, and injecting WhatsApp EXIF (`0x5741`) pack/author/`sound-sha256` metadata.
  */
 object WebpStickerEncoder {
 
     const val STICKER_SIZE = 512
     const val MAX_STATIC_BYTES = 99_000
-    const val MAX_ANIMATED_BYTES = 496_000
-    const val DEFAULT_ANIM_DURATION_MS = 10_000L
-    const val MAX_ANIM_DURATION_MS = 10_000L
-    const val DEFAULT_SOUND_ANIM_DURATION_MS = 10_000L
-    const val MAX_SOUND_STILL_DURATION_MS = 10_000L
-    const val MAX_SOUND_LONG_ANIM_DURATION_MS = 15_000L
-    const val MAX_SOUND_LONG_STILL_DURATION_MS = 20_000L
-    private const val MAX_EXTRACTED_FRAMES = 135
 
-    private data class AnimEncodingStep(
-        val maxFps: Int,
-        val quality: Int,
-        val detailSize: Int
+    // Standard 500 KB budget (legacy third-party Android sticker pack limit)
+    const val STANDARD_ANIMATED_PAYLOAD_BYTES = 485 * 1024
+    const val STANDARD_MAX_ANIMATED_BYTES = 500 * 1024
+
+    // True WhatsApp Web / Baileys High-Quality Animated Sticker budget (1 MB total / 990 KB WebP payload)
+    const val HIGH_QUALITY_PAYLOAD_BYTES = 990 * 1024
+    const val HIGH_QUALITY_MAX_ANIMATED_BYTES = 1024 * 1024
+    const val MAX_ANIMATED_BYTES = HIGH_QUALITY_MAX_ANIMATED_BYTES
+
+    // Up to full 60 seconds (1 minute) for animated & sound stickers (matching nickzzap / zapfast)
+    const val DEFAULT_ANIM_DURATION_MS = 10_000L
+    const val MAX_ANIM_DURATION_MS = 60_000L
+    const val DEFAULT_SOUND_ANIM_DURATION_MS = 60_000L
+    const val MAX_SOUND_STILL_DURATION_MS = 60_000L
+    const val MAX_SOUND_LONG_ANIM_DURATION_MS = 60_000L
+    const val MAX_SOUND_LONG_STILL_DURATION_MS = 60_000L
+
+    private const val MAX_STREAM_FRAMES = 1850 // 60s @ 30 fps
+
+    private data class NativeAnimTier(
+        val fps: Int,
+        val quality: Float,
+        val innerSide: Int,
+        val denoise: Boolean,
+        val method: Int
     )
 
-    // Motion-priority ladder: keeps 15–18 FPS across real-life camera videos of people & animals
-    // so gestures never look choppy or slow-motion, adjusting VP8 quantization/detail instead of dropping FPS.
-    private val ANIM_LADDER = arrayOf(
-        AnimEncodingStep(maxFps = 18, quality = 90, detailSize = 512),
-        AnimEncodingStep(maxFps = 18, quality = 78, detailSize = 512),
-        AnimEncodingStep(maxFps = 16, quality = 66, detailSize = 512),
-        AnimEncodingStep(maxFps = 16, quality = 54, detailSize = 512),
-        AnimEncodingStep(maxFps = 16, quality = 44, detailSize = 480),
-        AnimEncodingStep(maxFps = 15, quality = 38, detailSize = 448),
-        AnimEncodingStep(maxFps = 15, quality = 32, detailSize = 384),
-        AnimEncodingStep(maxFps = 15, quality = 26, detailSize = 336),
-        AnimEncodingStep(maxFps = 14, quality = 21, detailSize = 288),
-        AnimEncodingStep(maxFps = 12, quality = 16, detailSize = 240),
-        AnimEncodingStep(maxFps = 11, quality = 10, detailSize = 192),
-        AnimEncodingStep(maxFps = 10, quality = 6, detailSize = 160),
-        AnimEncodingStep(maxFps = 8, quality = 3, detailSize = 128)
+    /**
+     * 22 monotonically decreasing bitrate tiers (modeled after `nickzzap`'s `ANIMATED_WEBP_TIERS`).
+     * Binary search finds the highest-quality tier fitting inside `990 KB` (or `485 KB` compact mode)
+     * in at most 1–5 streaming passes.
+     */
+    private val NATIVE_ANIM_TIERS = arrayOf(
+        NativeAnimTier(fps = 30, quality = 75f, innerSide = 512, denoise = false, method = 3),
+        NativeAnimTier(fps = 30, quality = 62f, innerSide = 512, denoise = false, method = 3),
+        NativeAnimTier(fps = 24, quality = 58f, innerSide = 512, denoise = false, method = 3),
+        NativeAnimTier(fps = 24, quality = 48f, innerSide = 512, denoise = true,  method = 3),
+        NativeAnimTier(fps = 20, quality = 48f, innerSide = 512, denoise = true,  method = 3),
+        NativeAnimTier(fps = 18, quality = 42f, innerSide = 512, denoise = true,  method = 3),
+        NativeAnimTier(fps = 15, quality = 42f, innerSide = 512, denoise = true,  method = 4),
+        NativeAnimTier(fps = 15, quality = 34f, innerSide = 448, denoise = true,  method = 4),
+        NativeAnimTier(fps = 15, quality = 28f, innerSide = 384, denoise = true,  method = 4),
+        NativeAnimTier(fps = 12, quality = 34f, innerSide = 384, denoise = true,  method = 4),
+        NativeAnimTier(fps = 12, quality = 26f, innerSide = 320, denoise = true,  method = 4),
+        NativeAnimTier(fps = 10, quality = 28f, innerSide = 320, denoise = true,  method = 4),
+        NativeAnimTier(fps = 10, quality = 20f, innerSide = 256, denoise = true,  method = 4),
+        NativeAnimTier(fps = 8,  quality = 22f, innerSide = 256, denoise = true,  method = 4),
+        NativeAnimTier(fps = 8,  quality = 16f, innerSide = 224, denoise = true,  method = 4),
+        NativeAnimTier(fps = 6,  quality = 18f, innerSide = 224, denoise = true,  method = 4),
+        NativeAnimTier(fps = 6,  quality = 12f, innerSide = 192, denoise = true,  method = 4),
+        NativeAnimTier(fps = 5,  quality = 10f, innerSide = 160, denoise = true,  method = 4),
+        NativeAnimTier(fps = 4,  quality = 8f,  innerSide = 160, denoise = true,  method = 4),
+        NativeAnimTier(fps = 3,  quality = 6f,  innerSide = 144, denoise = true,  method = 4),
+        NativeAnimTier(fps = 2,  quality = 5f,  innerSide = 128, denoise = true,  method = 4),
+        NativeAnimTier(fps = 1,  quality = 3f,  innerSide = 128, denoise = true,  method = 4)
     )
 
     enum class FitMode {
-        CROP,     // cortar (padrão): preenche 512x512 cortando sobras
+        CROP,     // cortar (padrão): preenche 512x512 cortando sobras sem distorcer
         CONTAIN,  // inteiro / ajustar: mantém imagem toda com bordas transparentes
         STRETCH,  // esticar: estica para 512x512
         CIRCLE    // redondo: recorte circular 512x512 com cantos transparentes
@@ -88,7 +114,8 @@ object WebpStickerEncoder {
         val separateAudio: Boolean = false,
         val caption: String = "",
         val captionColor: Int = Color.WHITE,
-        val soundSha256Base64: String? = null
+        val soundSha256Base64: String? = null,
+        val highQuality: Boolean = true
     )
 
     data class EncodedSticker(
@@ -98,10 +125,14 @@ object WebpStickerEncoder {
         val frameCount: Int
     )
 
-    private data class ExtractedFrames(
-        val bitmaps: List<Bitmap>,
-        val totalDurationMs: Long,
-        val timestampsMs: LongArray? = null
+    private class TierAttemptResult(
+        val tempFile: File?,
+        val byteSize: Int,
+        val frameCount: Int,
+        val durationMs: Long,
+        val fps: Int,
+        val quality: Int,
+        val singleStaticBitmap: Bitmap? = null
     )
 
     @JvmStatic
@@ -135,7 +166,7 @@ object WebpStickerEncoder {
 
     /**
      * Extracts a single frame from a video at [options.startMs] and encodes it as a static 512x512 sticker
-     * (used by `/figsom parada`, which allows up to 10s of audio on a video frame).
+     * (used by `/figsom parada`, which allows up to 60s of audio on a static video frame).
      */
     @JvmStatic
     fun createVideoFrameSticker(
@@ -149,8 +180,7 @@ object WebpStickerEncoder {
         val rawFrame = try {
             setRetrieverDataSource(retriever, videoFile)
             val timeUs = options.startMs.coerceAtLeast(0L) * 1000L
-            retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
-                ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            decodeRetrieverFrameAt(retriever, timeUs)
                 ?: retriever.getFrameAtTime(0L)
         } finally {
             runCatching { retriever.release() }
@@ -175,11 +205,35 @@ object WebpStickerEncoder {
         soundSha256Base64: String?,
         onLog: ((String) -> Unit)?
     ): EncodedSticker {
+        val nativeReady = NativeWebpBridge.ensureLoaded()
+        val directBuf = if (nativeReady) {
+            ByteBuffer.allocateDirect(STICKER_SIZE * STICKER_SIZE * 4).also { buf ->
+                framed.copyPixelsToBuffer(buf)
+                buf.rewind()
+            }
+        } else {
+            null
+        }
+        val hasAlpha = framed.hasAlpha()
+
         try {
-            for (quality in intArrayOf(94, 86, 76, 64, 50, 36, 22)) {
-                val singleWebp = compressSingleWebp(framed, quality)
+            val qualities = intArrayOf(92, 84, 74, 62, 48, 34, 20)
+            for (quality in qualities) {
+                val singleWebp = if (directBuf != null) {
+                    directBuf.rewind()
+                    NativeWebpBridge.nativeEncodeStaticRgba(
+                        rgbaDirectBuf = directBuf,
+                        width = STICKER_SIZE,
+                        height = STICKER_SIZE,
+                        quality = quality.toFloat(),
+                        hasAlpha = hasAlpha,
+                        method = 4
+                    ) ?: compressSingleWebpFallback(framed, quality)
+                } else {
+                    compressSingleWebpFallback(framed, quality)
+                }
                 val withExif = injectWhatsAppExif(singleWebp, packName, author, soundSha256Base64)
-                if (withExif.size <= MAX_STATIC_BYTES || quality == 22) {
+                if (withExif.size <= MAX_STATIC_BYTES || quality == qualities.last()) {
                     onLog?.invoke("Figurinha estática pronta: ${withExif.size / 1024} KB (qualidade $quality)")
                     return EncodedSticker(
                         webpBytes = withExif,
@@ -194,11 +248,6 @@ object WebpStickerEncoder {
             runCatching { framed.recycle() }
         }
     }
-
-    private data class TimedBitmapFrame(
-        val bitmap: Bitmap,
-        var delayMs: Int
-    )
 
     @JvmStatic
     @JvmOverloads
@@ -217,322 +266,748 @@ object WebpStickerEncoder {
             return createVideoFrameSticker(videoFile, packName, author, opts, onLog)
         }
 
-        val extracted = extractAnimatedFrames(videoFile, opts, onLog)
-        val bitmaps = extracted.bitmaps
-        if (bitmaps.isEmpty()) {
-            throw IllegalStateException("Não foi possível extrair quadros do vídeo/GIF.")
+        if (!NativeWebpBridge.ensureLoaded()) {
+            return encodeAnimatedFallbackWithoutJni(videoFile, packName, author, opts, onLog)
         }
-        if (bitmaps.size == 1) {
-            return encodeSingleBitmapToSticker(
-                bitmaps[0],
-                packName,
-                author,
-                opts.soundSha256Base64,
-                onLog
+
+        val isGif = isGifFileHeader(videoFile)
+        val requestedMaxMs = opts.durationMs.coerceIn(300L, MAX_ANIM_DURATION_MS)
+        val probedMs = if (isGif) probeGifDurationMs(videoFile) else HardwareVideoFrameDecoder.probeVideoDurationMs(videoFile)
+        val startMs = opts.startMs.coerceAtLeast(0L)
+        val estClipMs = if (probedMs > startMs + 200L) {
+            min(requestedMaxMs, probedMs - startMs)
+        } else {
+            requestedMaxMs
+        }.coerceAtLeast(300L)
+
+        val payloadBudget = if (opts.highQuality) HIGH_QUALITY_PAYLOAD_BYTES else STANDARD_ANIMATED_PAYLOAD_BYTES
+        val maxFinalBytes = if (opts.highQuality) HIGH_QUALITY_MAX_ANIMATED_BYTES else STANDARD_MAX_ANIMATED_BYTES
+        val hasAlpha = isGif || opts.fitMode == FitMode.CONTAIN || opts.fitMode == FitMode.CIRCLE
+
+        val tempWorkDir = File(
+            videoFile.parentFile ?: File(System.getProperty("java.io.tmpdir", "/data/local/tmp")),
+            "webp_anim_${UUID.randomUUID().toString().take(8)}"
+        ).apply { mkdirs() }
+
+        // Single reusable 512x512 canvas + DirectByteBuffer across all passes (~2 MB total Java/native buffer!)
+        val framedBmp = Bitmap.createBitmap(STICKER_SIZE, STICKER_SIZE, Bitmap.Config.ARGB_8888)
+        val framedCanvas = Canvas(framedBmp)
+        val drawPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val drawMatrix = Matrix()
+        val rgbaDirectBuf = ByteBuffer.allocateDirect(STICKER_SIZE * STICKER_SIZE * 4)
+
+        var bestAttempt: TierAttemptResult? = null
+        var fallbackSmallest: TierAttemptResult? = null
+        var loggedDecodeSummary = false
+
+        fun runTierPass(tierIdx: Int): TierAttemptResult? {
+            val tier = NATIVE_ANIM_TIERS[tierIdx]
+            val outFile = File(tempWorkDir, "tier_$tierIdx.webp")
+            val handle = NativeWebpBridge.nativeAnimCreate(
+                width = STICKER_SIZE,
+                height = STICKER_SIZE,
+                quality = tier.quality,
+                method = tier.method,
+                innerSide = tier.innerSide,
+                denoise = tier.denoise,
+                hasAlpha = hasAlpha
             )
+            if (handle == 0L) return null
+
+            var addedFrames = 0
+            var lastTsMs = 0
+            var firstFrameCopy: Bitmap? = null
+            var streamSuccess = true
+
+            val onDecodedFrame: (Bitmap, Int, Boolean) -> Boolean = { rawBmp, ptsMs, opaqueSource ->
+                drawFrameInto512(
+                    source = rawBmp,
+                    target = framedBmp,
+                    canvas = framedCanvas,
+                    paint = drawPaint,
+                    matrix = drawMatrix,
+                    fitMode = opts.fitMode,
+                    isOpaqueVideo = opaqueSource,
+                    caption = opts.caption,
+                    captionColor = opts.captionColor
+                )
+                if (addedFrames == 0) {
+                    // Keep 1 copy only until frame #2 arrives in case input turns out to be a 1-frame still
+                    firstFrameCopy = framedBmp.copy(Bitmap.Config.ARGB_8888, false)
+                } else if (addedFrames == 1) {
+                    firstFrameCopy?.recycle()
+                    firstFrameCopy = null
+                }
+
+                rgbaDirectBuf.rewind()
+                framedBmp.copyPixelsToBuffer(rgbaDirectBuf)
+                rgbaDirectBuf.rewind()
+
+                val ok = NativeWebpBridge.nativeAnimAddFrame(handle, rgbaDirectBuf, ptsMs)
+                if (ok) {
+                    addedFrames++
+                    lastTsMs = max(lastTsMs, ptsMs)
+                } else {
+                    streamSuccess = false
+                }
+                ok
+            }
+
+            try {
+                var clipSpanMs = 0L
+                if (isGif) {
+                    clipSpanMs = streamGifFrames(videoFile, startMs, requestedMaxMs, tier.fps) { bmp, ts ->
+                        onDecodedFrame(bmp, ts, false)
+                    }
+                } else {
+                    val hwRes = HardwareVideoFrameDecoder.streamSequentialFrames(
+                        videoFile = videoFile,
+                        startMs = startMs,
+                        maxDurationMs = requestedMaxMs,
+                        targetFps = tier.fps,
+                        maxFrames = MAX_STREAM_FRAMES
+                    ) { bmp, ts ->
+                        onDecodedFrame(bmp, ts, true)
+                    }
+                    if (hwRes != null && addedFrames >= 1) {
+                        clipSpanMs = hwRes.clipDurationMs
+                        if (!loggedDecodeSummary) {
+                            loggedDecodeSummary = true
+                            onLog?.invoke(
+                                "GPU + libwebp 1.5: vídeo de ${String.format(java.util.Locale.US, "%.1f", clipSpanMs / 1000f)}s pronto para compressão HD (${if (opts.highQuality) "1 MB" else "500 KB"})..."
+                            )
+                        }
+                    } else {
+                        // Reset encoder if partial frame was pushed before hardware decoder bailed
+                        if (addedFrames > 0) {
+                            firstFrameCopy?.recycle()
+                            firstFrameCopy = null
+                            NativeWebpBridge.nativeAnimDestroy(handle)
+                            return runRetrieverOrGifTierPass(
+                                videoFile = videoFile,
+                                tierIdx = tierIdx,
+                                startMs = startMs,
+                                requestedMaxMs = requestedMaxMs,
+                                hasAlpha = hasAlpha,
+                                tempWorkDir = tempWorkDir,
+                                framedBmp = framedBmp,
+                                framedCanvas = framedCanvas,
+                                drawPaint = drawPaint,
+                                drawMatrix = drawMatrix,
+                                rgbaDirectBuf = rgbaDirectBuf,
+                                opts = opts
+                            )
+                        }
+                        clipSpanMs = streamRetrieverFrames(videoFile, startMs, requestedMaxMs, tier.fps) { bmp, ts ->
+                            onDecodedFrame(bmp, ts, true)
+                        }
+                        if (addedFrames == 0) {
+                            clipSpanMs = streamGifFrames(videoFile, startMs, requestedMaxMs, tier.fps) { bmp, ts ->
+                                onDecodedFrame(bmp, ts, false)
+                            }
+                        }
+                    }
+                }
+
+                if (!streamSuccess || addedFrames == 0) {
+                    firstFrameCopy?.recycle()
+                    NativeWebpBridge.nativeAnimDestroy(handle)
+                    return null
+                }
+
+                if (addedFrames == 1 && firstFrameCopy != null) {
+                    NativeWebpBridge.nativeAnimDestroy(handle)
+                    return TierAttemptResult(
+                        tempFile = null,
+                        byteSize = 0,
+                        frameCount = 1,
+                        durationMs = 0L,
+                        fps = tier.fps,
+                        quality = tier.quality.roundToInt(),
+                        singleStaticBitmap = firstFrameCopy
+                    )
+                }
+                firstFrameCopy?.recycle()
+                firstFrameCopy = null
+
+                val minFrameInterval = (1000.0 / tier.fps.coerceAtLeast(1)).roundToInt().coerceAtLeast(33)
+                val endTsMs = max(clipSpanMs.toInt(), lastTsMs + minFrameInterval)
+                val writtenBytes = NativeWebpBridge.nativeAnimFinalizeToFile(
+                    handle = handle,
+                    endTimestampMs = endTsMs,
+                    outPath = outFile.absolutePath
+                )
+                if (writtenBytes <= 0 || !outFile.exists()) {
+                    outFile.delete()
+                    return null
+                }
+
+                return TierAttemptResult(
+                    tempFile = outFile,
+                    byteSize = writtenBytes,
+                    frameCount = addedFrames,
+                    durationMs = endTsMs.toLong(),
+                    fps = tier.fps,
+                    quality = tier.quality.roundToInt()
+                )
+            } catch (t: Throwable) {
+                firstFrameCopy?.recycle()
+                runCatching { NativeWebpBridge.nativeAnimDestroy(handle) }
+                outFile.delete()
+                return null
+            }
+        }
+
+        fun recordAttempt(candidate: TierAttemptResult) {
+            if (candidate.byteSize <= payloadBudget) {
+                bestAttempt?.tempFile?.takeIf { it != candidate.tempFile }?.delete()
+                bestAttempt = candidate
+            } else {
+                val curFallback = fallbackSmallest
+                if (curFallback == null || candidate.byteSize < curFallback.byteSize) {
+                    curFallback?.tempFile?.takeIf { it != candidate.tempFile && it != bestAttempt?.tempFile }?.delete()
+                    fallbackSmallest = candidate
+                } else if (candidate.tempFile != bestAttempt?.tempFile) {
+                    candidate.tempFile?.delete()
+                }
+            }
         }
 
         try {
-            val totalDurationMs = extracted.totalDurationMs.coerceAtLeast(300L)
-            val sourceFps = (bitmaps.size * 1000.0 / totalDurationMs).coerceAtLeast(1.0)
-            val hasSourceAlpha = bitmaps.any { it.hasAlpha() }
+            var lo = 0
+            var hi = NATIVE_ANIM_TIERS.lastIndex
 
-            // Fast 3-frame sample estimator so heavy 10s videos jump directly near the optimal quality step
-            val startStepIdx = estimateStartingLadderStep(bitmaps, sourceFps)
-
-            for (stepIdx in startStepIdx until ANIM_LADDER.size) {
-                val step = ANIM_LADDER[stepIdx]
-                val effectiveFps = min(step.maxFps.toDouble(), sourceFps)
-                val timedFrames = pickAndTimeFrames(
-                    bitmaps = bitmaps,
-                    timestampsMs = extracted.timestampsMs,
-                    sourceFps = sourceFps,
-                    effectiveFps = effectiveFps,
-                    totalDurationMs = totalDurationMs
-                )
-
-                val isLastAttempt = stepIdx == ANIM_LADDER.lastIndex
-                val framePayloads = ArrayList<AnmfFramePayload>(timedFrames.size)
-                var anyAlpha = hasSourceAlpha
-                var runningBytes = 320
-                var exceededEarly = false
-                val refPixels = if (!hasSourceAlpha) IntArray(STICKER_SIZE * STICKER_SIZE) else null
-                val curPixels = if (!hasSourceAlpha) IntArray(STICKER_SIZE * STICKER_SIZE) else null
-                val refCanvasBmp = if (!hasSourceAlpha) {
-                    Bitmap.createBitmap(STICKER_SIZE, STICKER_SIZE, Bitmap.Config.ARGB_8888)
-                } else {
-                    null
+            // Fast-path: clips <= 14s in 1 MB HQ mode (or <= 6s in 500 KB mode) try Tier 0 (30 FPS @ q=75) directly!
+            val tryTierZeroFirst = (opts.highQuality && estClipMs <= 14_000L) || (!opts.highQuality && estClipMs <= 6_000L)
+            if (tryTierZeroFirst) {
+                val firstTry = runTierPass(0)
+                if (firstTry?.singleStaticBitmap != null) {
+                    return encodeSingleBitmapToSticker(
+                        firstTry.singleStaticBitmap,
+                        packName,
+                        author,
+                        opts.soundSha256Base64,
+                        onLog
+                    )
                 }
-                val refCanvas = refCanvasBmp?.let(::Canvas)
+                if (firstTry != null) {
+                    recordAttempt(firstTry)
+                    if (firstTry.byteSize <= payloadBudget) {
+                        lo = NATIVE_ANIM_TIERS.size // Done in 1 single pass at maximum 30 FPS quality!
+                    } else {
+                        lo = 1
+                    }
+                }
+            } else {
+                // Smart initial pivot for longer 15s–60s clips: avoids decoding 1800 frames at 30fps/q=75 if heavy,
+                // while still allowing binary search to climb up to 24–30 FPS if the video compresses cleanly!
+                val initialMid = when {
+                    estClipMs <= 28_000L -> if (opts.highQuality) 4 else 8
+                    estClipMs <= 45_000L -> if (opts.highQuality) 6 else 10
+                    else -> if (opts.highQuality) 8 else 12
+                }.coerceIn(0, hi)
 
-                try {
-                    for (fIdx in timedFrames.indices) {
-                        val tf = timedFrames[fIdx]
-                        val workingBmp = if (step.detailSize < STICKER_SIZE) {
-                            downscaleAndRestore512(tf.bitmap, step.detailSize)
-                        } else {
-                            tf.bitmap
-                        }
+                val pivotTry = runTierPass(initialMid)
+                if (pivotTry?.singleStaticBitmap != null) {
+                    return encodeSingleBitmapToSticker(
+                        pivotTry.singleStaticBitmap,
+                        packName,
+                        author,
+                        opts.soundSha256Base64,
+                        onLog
+                    )
+                }
+                if (pivotTry != null) {
+                    recordAttempt(pivotTry)
+                    if (pivotTry.byteSize <= payloadBudget) {
+                        hi = initialMid - 1
+                    } else {
+                        lo = initialMid + 1
+                    }
+                }
+            }
 
-                        try {
-                            var subX = 0
-                            var subY = 0
-                            var subW = STICKER_SIZE
-                            var subH = STICKER_SIZE
-                            var cropBmp: Bitmap = workingBmp
+            // Binary search [lo..hi] (at most 4 passes) for the highest-quality tier fitting payloadBudget
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                val attempt = runTierPass(mid)
+                if (attempt?.singleStaticBitmap != null) {
+                    return encodeSingleBitmapToSticker(
+                        attempt.singleStaticBitmap,
+                        packName,
+                        author,
+                        opts.soundSha256Base64,
+                        onLog
+                    )
+                }
+                if (attempt == null) {
+                    // Decoding failed completely -> try single static image fallback
+                    break
+                }
+                recordAttempt(attempt)
+                if (attempt.byteSize <= payloadBudget) {
+                    hi = mid - 1
+                } else {
+                    lo = mid + 1
+                }
+            }
 
-                            // Use WebP ANMF even-aligned sub-rectangle delta encoding on intermediate opaque frames
-                            if (!hasSourceAlpha && fIdx > 0 && (fIdx % 16) != 0 && refPixels != null && curPixels != null) {
-                                workingBmp.getPixels(curPixels, 0, STICKER_SIZE, 0, 0, STICKER_SIZE, STICKER_SIZE)
-                                val rect = computeChangedEvenRect(refPixels, curPixels)
-                                if (rect != null && rect[2] * rect[3] < (STICKER_SIZE * STICKER_SIZE * 82) / 100) {
-                                    subX = rect[0]
-                                    subY = rect[1]
-                                    subW = rect[2]
-                                    subH = rect[3]
-                                    cropBmp = Bitmap.createBitmap(workingBmp, subX, subY, subW, subH).apply {
-                                        setHasAlpha(false)
-                                    }
-                                }
-                            }
+            val chosen = bestAttempt ?: fallbackSmallest
+            if (chosen != null && chosen.tempFile != null && chosen.tempFile.exists()) {
+                val rawWebp = chosen.tempFile.readBytes()
+                val withExif = injectWhatsAppExif(rawWebp, packName, author, opts.soundSha256Base64)
 
-                            try {
-                                val singleWebp = compressSingleWebp(cropBmp, step.quality)
-                                val bitstream = extractFrameBitstream(singleWebp) ?: continue
-                                if (bitstream.hasAlpha) anyAlpha = true
-
-                                // Update reference canvas from actual decoded lossy WebP so errors never accumulate
-                                if (refCanvas != null && refCanvasBmp != null && refPixels != null) {
-                                    val decodedSub = BitmapFactory.decodeByteArray(singleWebp, 0, singleWebp.size)
-                                    if (decodedSub != null) {
-                                        refCanvas.drawBitmap(decodedSub, subX.toFloat(), subY.toFloat(), null)
-                                        decodedSub.recycle()
-                                        refCanvasBmp.getPixels(refPixels, 0, STICKER_SIZE, 0, 0, STICKER_SIZE, STICKER_SIZE)
-                                    } else {
-                                        workingBmp.getPixels(refPixels, 0, STICKER_SIZE, 0, 0, STICKER_SIZE, STICKER_SIZE)
-                                    }
-                                }
-
-                                framePayloads.add(
-                                    AnmfFramePayload(
-                                        bytes = bitstream.bytes,
-                                        hasAlpha = bitstream.hasAlpha,
-                                        x = subX,
-                                        y = subY,
-                                        width = subW,
-                                        height = subH,
-                                        delayMs = tf.delayMs
-                                    )
+                // Rare edge case: EXIF pushed a borderline 990 KB payload slightly above 1024 KB -> step down 1 tier
+                if (withExif.size > maxFinalBytes && bestAttempt != null) {
+                    val safeIdx = NATIVE_ANIM_TIERS.indexOfFirst {
+                        it.fps <= chosen.fps && it.quality.roundToInt() < chosen.quality
+                    }
+                    if (safeIdx >= 0) {
+                        val safer = runTierPass(safeIdx)
+                        if (safer?.tempFile != null && safer.tempFile.exists()) {
+                            val saferWithExif = injectWhatsAppExif(
+                                safer.tempFile.readBytes(),
+                                packName,
+                                author,
+                                opts.soundSha256Base64
+                            )
+                            safer.tempFile.delete()
+                            if (saferWithExif.size <= maxFinalBytes) {
+                                onLog?.invoke(
+                                    "Figurinha 512×512 HD pronta: ${saferWithExif.size / 1024} KB (${safer.frameCount} quadros @ ${safer.fps} fps, q=${safer.quality}, ${String.format(java.util.Locale.US, "%.1f", safer.durationMs / 1000f)}s)"
                                 )
-                                runningBytes += bitstream.bytes.size + 24
-                                if (!isLastAttempt && runningBytes > MAX_ANIMATED_BYTES) {
-                                    exceededEarly = true
-                                    break
-                                }
-                            } finally {
-                                if (cropBmp !== workingBmp) runCatching { cropBmp.recycle() }
+                                return EncodedSticker(
+                                    webpBytes = saferWithExif,
+                                    isAnimated = true,
+                                    durationMs = safer.durationMs,
+                                    frameCount = safer.frameCount
+                                )
                             }
-                        } finally {
-                            if (workingBmp !== tf.bitmap) runCatching { workingBmp.recycle() }
                         }
                     }
-                } finally {
-                    runCatching { refCanvasBmp?.recycle() }
                 }
 
-                if (exceededEarly) continue
-
-                if (framePayloads.size < 2) {
-                    throw IllegalStateException("Falha ao codificar quadros WebP do vídeo/GIF.")
-                }
-
-                val muxed = muxAnimatedWebp(
-                    frames = framePayloads,
-                    hasAlpha = anyAlpha,
-                    packName = packName,
-                    author = author,
-                    soundSha256Base64 = opts.soundSha256Base64
+                onLog?.invoke(
+                    "Figurinha 512×512 HD pronta: ${withExif.size / 1024} KB (${chosen.frameCount} quadros @ ${chosen.fps} fps, q=${chosen.quality}, ${String.format(java.util.Locale.US, "%.1f", chosen.durationMs / 1000f)}s)"
                 )
-
-                if (muxed.size <= MAX_ANIMATED_BYTES || isLastAttempt) {
-                    val actualAnimMs = framePayloads.sumOf { it.delayMs.toLong() }
-                    onLog?.invoke(
-                        "Figurinha 512×512 pronta: ${muxed.size / 1024} KB (${framePayloads.size} quadros @ ${effectiveFps.roundToInt()} fps, q=${step.quality})"
-                    )
-                    return EncodedSticker(
-                        webpBytes = muxed,
-                        isAnimated = true,
-                        durationMs = actualAnimMs,
-                        frameCount = framePayloads.size
-                    )
-                }
+                return EncodedSticker(
+                    webpBytes = withExif,
+                    isAnimated = true,
+                    durationMs = chosen.durationMs,
+                    frameCount = chosen.frameCount
+                )
             }
-            throw IllegalStateException("Não foi possível comprimir a figurinha animada abaixo de 500 KB.")
+
+            // Final static image fallback if file was actually a static image disguised with video/gif extension
+            decodeOrientedBitmap(videoFile)?.let { bmp ->
+                val framed = frameBitmap512(
+                    source = bmp,
+                    fitMode = opts.fitMode,
+                    isOpaqueVideo = false,
+                    caption = opts.caption,
+                    captionColor = opts.captionColor
+                )
+                if (framed !== bmp) bmp.recycle()
+                return encodeSingleBitmapToSticker(framed, packName, author, opts.soundSha256Base64, onLog)
+            }
+
+            throw IllegalStateException("Não foi possível codificar os quadros do vídeo/GIF.")
         } finally {
-            bitmaps.forEach { runCatching { it.recycle() } }
+            runCatching { framedBmp.recycle() }
+            runCatching { tempWorkDir.deleteRecursively() }
         }
     }
 
-    /**
-     * Selects frames at [effectiveFps] while preserving exact hardware `presentationTimeUs` intervals
-     * (so Variable-Frame-Rate camera clips of people & animals play at 1:1 natural speed) and only
-     * merges 100% pixel-identical consecutive frames (never freezing subtle real-life gestures).
-     */
-    private fun pickAndTimeFrames(
-        bitmaps: List<Bitmap>,
-        timestampsMs: LongArray?,
-        sourceFps: Double,
-        effectiveFps: Double,
-        totalDurationMs: Long
-    ): List<TimedBitmapFrame> {
-        val pickedIndices = ArrayList<Int>(bitmaps.size)
-        var lastIdx = -1
-        var k = 0
-        while (true) {
-            val srcIdx = ((k * sourceFps) / effectiveFps).roundToInt()
-            if (srcIdx >= bitmaps.size) break
-            if (srcIdx != lastIdx) {
-                pickedIndices.add(srcIdx)
-                lastIdx = srcIdx
+    private fun runRetrieverOrGifTierPass(
+        videoFile: File,
+        tierIdx: Int,
+        startMs: Long,
+        requestedMaxMs: Long,
+        hasAlpha: Boolean,
+        tempWorkDir: File,
+        framedBmp: Bitmap,
+        framedCanvas: Canvas,
+        drawPaint: Paint,
+        drawMatrix: Matrix,
+        rgbaDirectBuf: ByteBuffer,
+        opts: StickerOptions
+    ): TierAttemptResult? {
+        val tier = NATIVE_ANIM_TIERS[tierIdx]
+        val outFile = File(tempWorkDir, "tier_fb_$tierIdx.webp")
+        val handle = NativeWebpBridge.nativeAnimCreate(
+            width = STICKER_SIZE,
+            height = STICKER_SIZE,
+            quality = tier.quality,
+            method = tier.method,
+            innerSide = tier.innerSide,
+            denoise = tier.denoise,
+            hasAlpha = hasAlpha
+        )
+        if (handle == 0L) return null
+
+        var addedFrames = 0
+        var lastTsMs = 0
+        val pushFrame: (Bitmap, Int, Boolean) -> Boolean = { rawBmp, ptsMs, opaque ->
+            drawFrameInto512(
+                source = rawBmp,
+                target = framedBmp,
+                canvas = framedCanvas,
+                paint = drawPaint,
+                matrix = drawMatrix,
+                fitMode = opts.fitMode,
+                isOpaqueVideo = opaque,
+                caption = opts.caption,
+                captionColor = opts.captionColor
+            )
+            rgbaDirectBuf.rewind()
+            framedBmp.copyPixelsToBuffer(rgbaDirectBuf)
+            rgbaDirectBuf.rewind()
+            val ok = NativeWebpBridge.nativeAnimAddFrame(handle, rgbaDirectBuf, ptsMs)
+            if (ok) {
+                addedFrames++
+                lastTsMs = max(lastTsMs, ptsMs)
             }
-            k++
-        }
-        if (pickedIndices.size < 2 && bitmaps.size >= 2) {
-            pickedIndices.clear()
-            pickedIndices.add(0)
-            pickedIndices.add(bitmaps.lastIndex)
+            ok
         }
 
-        val count = pickedIndices.size
-        val initial = ArrayList<TimedBitmapFrame>(count)
-        val hasValidPts = timestampsMs != null && timestampsMs.size == bitmaps.size
-
-        for (i in 0 until count) {
-            val idx = pickedIndices[i]
-            val delay = if (hasValidPts) {
-                val curPts = timestampsMs!![idx]
-                val nextPts = if (i + 1 < count) {
-                    timestampsMs[pickedIndices[i + 1]]
-                } else {
-                    max(totalDurationMs, curPts + (1000.0 / effectiveFps).roundToInt())
-                }
-                (nextPts - curPts).toInt().coerceIn(24, 1000)
-            } else {
-                val startT = (i.toLong() * totalDurationMs) / count
-                val endT = ((i + 1).toLong() * totalDurationMs) / count
-                (endT - startT).toInt().coerceIn(24, 1000)
-            }
-            initial.add(TimedBitmapFrame(bitmaps[idx], delay))
-        }
-        if (initial.size <= 2) return initial
-
-        val merged = ArrayList<TimedBitmapFrame>(initial.size)
-        merged.add(initial[0])
-        for (i in 1 until initial.size) {
-            val prev = merged.last()
-            val cur = initial[i]
-            if (merged.size >= 2 && prev.delayMs + cur.delayMs <= 1200 && areBitmapsStrictlyIdentical(prev.bitmap, cur.bitmap)) {
-                prev.delayMs += cur.delayMs
-            } else {
-                merged.add(cur)
-            }
-        }
-        return merged
-    }
-
-    private fun areBitmapsStrictlyIdentical(a: Bitmap, b: Bitmap): Boolean {
-        if (a === b) return true
-        if (a.hasAlpha() != b.hasAlpha()) return false
-        var y = 2
-        while (y < STICKER_SIZE) {
-            var x = 2
-            while (x < STICKER_SIZE) {
-                if (a.getPixel(x, y) != b.getPixel(x, y)) return false
-                x += 6
-            }
-            y += 6
-        }
-        return true
-    }
-
-    /**
-     * Finds the tight even-aligned bounding rectangle `[x, y, w, h]` of changed pixels between [prev] and [curr].
-     */
-    private fun computeChangedEvenRect(prev: IntArray, curr: IntArray): IntArray? {
-        var minX = STICKER_SIZE
-        var minY = STICKER_SIZE
-        var maxX = -1
-        var maxY = -1
-
-        for (y in 0 until STICKER_SIZE) {
-            val rowOff = y * STICKER_SIZE
-            for (x in 0 until STICKER_SIZE) {
-                val p1 = prev[rowOff + x]
-                val p2 = curr[rowOff + x]
-                if (p1 == p2) continue
-                val dr = kotlin.math.abs(((p1 shr 16) and 0xFF) - ((p2 shr 16) and 0xFF))
-                val dg = kotlin.math.abs(((p1 shr 8) and 0xFF) - ((p2 shr 8) and 0xFF))
-                val db = kotlin.math.abs((p1 and 0xFF) - (p2 and 0xFF))
-                if (dr > 2 || dg > 2 || db > 2) {
-                    if (x < minX) minX = x
-                    if (x > maxX) maxX = x
-                    if (y < minY) minY = y
-                    if (y > maxY) maxY = y
-                }
-            }
-        }
-        if (maxX < minX || maxY < minY) {
-            // Identical within threshold -> minimal 2x2 patch at (0,0)
-            return intArrayOf(0, 0, 2, 2)
-        }
-        // Expand by 2px margin for VP8 macroblock edges and align X,Y down to even coordinates
-        val alignedX = (minX - 2).coerceAtLeast(0) and 0x7FFFFFFE
-        val alignedY = (minY - 2).coerceAtLeast(0) and 0x7FFFFFFE
-        val rawEndX = (maxX + 3).coerceAtMost(STICKER_SIZE)
-        val rawEndY = (maxY + 3).coerceAtMost(STICKER_SIZE)
-        var w = (rawEndX - alignedX).coerceAtLeast(2)
-        var h = (rawEndY - alignedY).coerceAtLeast(2)
-        if ((w and 1) == 1) w = (w + 1).coerceAtMost(STICKER_SIZE - alignedX)
-        if ((h and 1) == 1) h = (h + 1).coerceAtMost(STICKER_SIZE - alignedY)
-        if (w < 2 || h < 2) return null
-        return intArrayOf(alignedX, alignedY, w, h)
-    }
-
-    private fun estimateStartingLadderStep(bitmaps: List<Bitmap>, sourceFps: Double): Int {
-        if (bitmaps.size <= 16) return 0
-        val sampleIndices = intArrayOf(0, bitmaps.size / 2, bitmaps.lastIndex).distinct()
-        for (idx in 0 until ANIM_LADDER.lastIndex) {
-            val step = ANIM_LADDER[idx]
-            val effectiveFps = min(step.maxFps.toDouble(), sourceFps)
-            val estFrameCount = max(2, (bitmaps.size * (effectiveFps / sourceFps)).roundToInt())
-            var sampleBytes = 0
-            for (sIdx in sampleIndices) {
-                val src = bitmaps[sIdx]
-                val work = if (step.detailSize < STICKER_SIZE) downscaleAndRestore512(src, step.detailSize) else src
-                try {
-                    sampleBytes += compressSingleWebp(work, step.quality).size
-                } finally {
-                    if (work !== src) runCatching { work.recycle() }
-                }
-            }
-            val avgFrameBytes = sampleBytes / sampleIndices.size
-            // Account for delta sub-rect savings (~0.78x on typical videos) while avoiding wasted full passes on huge clips
-            val projectedTotal = (avgFrameBytes * estFrameCount * 0.78).toInt()
-            if (projectedTotal <= (MAX_ANIMATED_BYTES * 1.18).toInt()) {
-                return max(0, idx - 1)
-            }
-        }
-        return max(0, ANIM_LADDER.lastIndex - 1)
-    }
-
-    private fun downscaleAndRestore512(source512: Bitmap, detailSize: Int): Bitmap {
-        val small = Bitmap.createScaledBitmap(source512, detailSize, detailSize, true)
         return try {
-            val restored = Bitmap.createScaledBitmap(small, STICKER_SIZE, STICKER_SIZE, true)
-            restored.setHasAlpha(source512.hasAlpha())
-            restored
+            var spanMs = streamRetrieverFrames(videoFile, startMs, requestedMaxMs, tier.fps) { bmp, ts ->
+                pushFrame(bmp, ts, true)
+            }
+            if (addedFrames == 0) {
+                spanMs = streamGifFrames(videoFile, startMs, requestedMaxMs, tier.fps) { bmp, ts ->
+                    pushFrame(bmp, ts, false)
+                }
+            }
+            if (addedFrames < 2) {
+                NativeWebpBridge.nativeAnimDestroy(handle)
+                outFile.delete()
+                return null
+            }
+            val minStep = (1000.0 / tier.fps.coerceAtLeast(1)).roundToInt().coerceAtLeast(33)
+            val endTsMs = max(spanMs.toInt(), lastTsMs + minStep)
+            val written = NativeWebpBridge.nativeAnimFinalizeToFile(handle, endTsMs, outFile.absolutePath)
+            if (written <= 0 || !outFile.exists()) {
+                outFile.delete()
+                null
+            } else {
+                TierAttemptResult(
+                    tempFile = outFile,
+                    byteSize = written,
+                    frameCount = addedFrames,
+                    durationMs = endTsMs.toLong(),
+                    fps = tier.fps,
+                    quality = tier.quality.roundToInt()
+                )
+            }
+        } catch (_: Throwable) {
+            runCatching { NativeWebpBridge.nativeAnimDestroy(handle) }
+            outFile.delete()
+            null
+        }
+    }
+
+    /**
+     * Streams frames from [MediaMetadataRetriever] one-by-one, immediately recycling each decoded frame
+     * after [onFrame] draws it into the single 512×512 canvas (zero `List<Bitmap>` heap accumulation!).
+     */
+    private fun streamRetrieverFrames(
+        file: File,
+        startMs: Long,
+        maxDurationMs: Long,
+        targetFps: Int,
+        onFrame: (Bitmap, Int) -> Boolean
+    ): Long {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            setRetrieverDataSource(retriever, file)
+            val rawDurationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 3_000L
+            val safeStartMs = startMs.coerceIn(0L, max(0L, rawDurationMs - 200L))
+            val availableMs = max(300L, rawDurationMs - safeStartMs)
+            val clipDurationMs = min(maxDurationMs.coerceIn(300L, MAX_ANIM_DURATION_MS), availableMs)
+
+            val clampedFps = targetFps.coerceIn(1, 24)
+            val intervalMs = (1000.0 / clampedFps).roundToInt().coerceAtLeast(40)
+            val totalFrames = (clipDurationMs / intervalMs).toInt().coerceIn(2, MAX_STREAM_FRAMES)
+
+            var emitted = 0
+            for (f in 0 until totalFrames) {
+                val relMs = ((f.toLong() * clipDurationMs) / totalFrames).toInt()
+                val timeUs = (safeStartMs + relMs) * 1000L
+                val rawFrame = decodeRetrieverFrameAt(retriever, timeUs) ?: continue
+                val keepGoing = try {
+                    onFrame(rawFrame, relMs)
+                } finally {
+                    runCatching { rawFrame.recycle() }
+                }
+                emitted++
+                if (!keepGoing) break
+            }
+            if (emitted > 0) clipDurationMs else 0L
+        } catch (_: Throwable) {
+            0L
         } finally {
-            if (small !== source512) runCatching { small.recycle() }
+            runCatching { retriever.release() }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun probeGifDurationMs(file: File): Long = runCatching {
+        val movie = FileInputStream(file).use { Movie.decodeStream(it) } ?: return 0L
+        movie.duration().takeIf { it > 0 }?.toLong() ?: 2_000L
+    }.getOrDefault(0L)
+
+    /**
+     * Streams animated GIF frames using a SINGLE reusable raw `Bitmap` + `Canvas` (zero per-frame allocations!).
+     */
+    @Suppress("DEPRECATION")
+    private fun streamGifFrames(
+        file: File,
+        startMs: Long,
+        maxDurationMs: Long,
+        targetFps: Int,
+        onFrame: (Bitmap, Int) -> Boolean
+    ): Long {
+        var rawBmp: Bitmap? = null
+        return try {
+            val movie = FileInputStream(file).use { Movie.decodeStream(it) } ?: return 0L
+            val w = movie.width()
+            val h = movie.height()
+            if (w <= 0 || h <= 0) return 0L
+
+            val rawDuration = movie.duration().takeIf { it > 0 } ?: 2_000
+            val clipDurationMs = min(
+                maxDurationMs.coerceIn(300L, MAX_ANIM_DURATION_MS),
+                max(400, rawDuration).toLong()
+            )
+            val effFps = targetFps.coerceIn(1, 20)
+            val intervalMs = (1000.0 / effFps).roundToInt().coerceAtLeast(50)
+            val totalFrames = (clipDurationMs / intervalMs).toInt().coerceIn(2, MAX_STREAM_FRAMES)
+
+            rawBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val gifCanvas = Canvas(rawBmp)
+
+            for (i in 0 until totalFrames) {
+                val relMs = i * intervalMs
+                if (relMs >= clipDurationMs) break
+                gifCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                val movieTime = ((startMs.toInt() + relMs) % max(1, rawDuration))
+                movie.setTime(movieTime)
+                movie.draw(gifCanvas, 0f, 0f)
+                if (!onFrame(rawBmp, relMs)) break
+            }
+            clipDurationMs
+        } catch (_: Throwable) {
+            0L
+        } finally {
+            runCatching { rawBmp?.recycle() }
+        }
+    }
+
+    /**
+     * Draws [source] into the reusable 512×512 [target] via [canvas] without allocating a new `Bitmap`.
+     */
+    private fun drawFrameInto512(
+        source: Bitmap,
+        target: Bitmap,
+        canvas: Canvas,
+        paint: Paint,
+        matrix: Matrix,
+        fitMode: FitMode,
+        isOpaqueVideo: Boolean,
+        caption: String,
+        captionColor: Int
+    ) {
+        val srcW = source.width.toFloat().coerceAtLeast(1f)
+        val srcH = source.height.toFloat().coerceAtLeast(1f)
+
+        matrix.reset()
+        when (fitMode) {
+            FitMode.STRETCH -> {
+                matrix.postScale(STICKER_SIZE / srcW, STICKER_SIZE / srcH)
+            }
+            FitMode.CONTAIN -> {
+                val scale = min(STICKER_SIZE / srcW, STICKER_SIZE / srcH)
+                val dx = (STICKER_SIZE - srcW * scale) / 2f
+                val dy = (STICKER_SIZE - srcH * scale) / 2f
+                matrix.postScale(scale, scale)
+                matrix.postTranslate(dx, dy)
+            }
+            FitMode.CROP, FitMode.CIRCLE -> {
+                val scale = max(STICKER_SIZE / srcW, STICKER_SIZE / srcH)
+                val dx = (STICKER_SIZE - srcW * scale) / 2f
+                val dy = (STICKER_SIZE - srcH * scale) / 2f
+                matrix.postScale(scale, scale)
+                matrix.postTranslate(dx, dy)
+            }
+        }
+
+        val needsAlpha = when (fitMode) {
+            FitMode.CIRCLE -> true
+            FitMode.CONTAIN -> true
+            FitMode.CROP, FitMode.STRETCH -> !isOpaqueVideo && source.hasAlpha()
+        }
+
+        paint.shader = null
+        if (fitMode == FitMode.CIRCLE) {
+            canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            val shader = BitmapShader(source, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            shader.setLocalMatrix(matrix)
+            paint.shader = shader
+            val radius = STICKER_SIZE / 2f
+            canvas.drawCircle(radius, radius, radius, paint)
+            paint.shader = null
+        } else {
+            if (needsAlpha) {
+                canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            } else {
+                canvas.drawColor(Color.BLACK)
+            }
+            canvas.drawBitmap(source, matrix, paint)
+        }
+
+        if (caption.isNotBlank()) {
+            drawMemeCaption(canvas, caption.trim(), captionColor)
+        }
+        target.setHasAlpha(needsAlpha)
+    }
+
+    private fun frameBitmap512(
+        source: Bitmap,
+        fitMode: FitMode,
+        isOpaqueVideo: Boolean,
+        caption: String,
+        captionColor: Int
+    ): Bitmap {
+        val target = Bitmap.createBitmap(STICKER_SIZE, STICKER_SIZE, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(target)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val matrix = Matrix()
+        drawFrameInto512(
+            source = source,
+            target = target,
+            canvas = canvas,
+            paint = paint,
+            matrix = matrix,
+            fitMode = fitMode,
+            isOpaqueVideo = isOpaqueVideo,
+            caption = caption,
+            captionColor = captionColor
+        )
+        return target
+    }
+
+    /**
+     * Compact non-JNI streaming fallback in case native `.so` is unavailable on a non-ARM emulator.
+     */
+    private fun encodeAnimatedFallbackWithoutJni(
+        videoFile: File,
+        packName: String,
+        author: String,
+        opts: StickerOptions,
+        onLog: ((String) -> Unit)?
+    ): EncodedSticker {
+        val payloadBudget = if (opts.highQuality) HIGH_QUALITY_PAYLOAD_BYTES else STANDARD_ANIMATED_PAYLOAD_BYTES
+        val requestedMaxMs = opts.durationMs.coerceIn(300L, MAX_ANIM_DURATION_MS)
+        val startMs = opts.startMs.coerceAtLeast(0L)
+        val framedBmp = Bitmap.createBitmap(STICKER_SIZE, STICKER_SIZE, Bitmap.Config.ARGB_8888)
+        val framedCanvas = Canvas(framedBmp)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val matrix = Matrix()
+
+        try {
+            val steps = arrayOf(15 to 70, 12 to 45, 10 to 28, 6 to 16, 3 to 8)
+            for (idx in steps.indices) {
+                val (fps, quality) = steps[idx]
+                val isLast = idx == steps.lastIndex
+                val frames = ArrayList<Pair<ByteArray, Int>>()
+                val timestamps = ArrayList<Int>()
+                var anyAlpha = false
+                var runningBytes = 256
+                var exceeded = false
+
+                val push: (Bitmap, Int, Boolean) -> Boolean = { rawBmp, tsMs, opaque ->
+                    drawFrameInto512(
+                        source = rawBmp,
+                        target = framedBmp,
+                        canvas = framedCanvas,
+                        paint = paint,
+                        matrix = matrix,
+                        fitMode = opts.fitMode,
+                        isOpaqueVideo = opaque,
+                        caption = opts.caption,
+                        captionColor = opts.captionColor
+                    )
+                    val single = compressSingleWebpFallback(framedBmp, quality)
+                    val bit = extractFrameBitstream(single)
+                    if (bit != null) {
+                        if (bit.hasAlpha) anyAlpha = true
+                        frames.add(bit.bytes to tsMs)
+                        timestamps.add(tsMs)
+                        runningBytes += bit.bytes.size + 24
+                        if (!isLast && runningBytes > payloadBudget) {
+                            exceeded = true
+                        }
+                    }
+                    !exceeded
+                }
+
+                val clipMs = if (isGifFileHeader(videoFile)) {
+                    streamGifFrames(videoFile, startMs, requestedMaxMs, fps) { b, t -> push(b, t, false) }
+                } else {
+                    HardwareVideoFrameDecoder.streamSequentialFrames(
+                        videoFile = videoFile,
+                        startMs = startMs,
+                        maxDurationMs = requestedMaxMs,
+                        targetFps = fps,
+                        maxFrames = MAX_STREAM_FRAMES
+                    ) { b, t -> push(b, t, true) }?.clipDurationMs
+                        ?: streamRetrieverFrames(videoFile, startMs, requestedMaxMs, fps) { b, t -> push(b, t, true) }
+                }
+
+                if (exceeded) continue
+                if (frames.size == 1) {
+                    return createVideoFrameSticker(videoFile, packName, author, opts, onLog)
+                }
+                if (frames.size < 2) break
+
+                val body = ByteArrayOutputStream(runningBytes + 512)
+                body.write("WEBP".toByteArray(Charsets.US_ASCII))
+                val vp8x = ByteArray(10)
+                vp8x[0] = (0x02 or 0x08 or (if (anyAlpha) 0x10 else 0)).toByte()
+                writeUInt24LE(vp8x, 4, STICKER_SIZE - 1)
+                writeUInt24LE(vp8x, 7, STICKER_SIZE - 1)
+                writeChunk(body, "VP8X", vp8x)
+                writeChunk(body, "ANIM", byteArrayOf(0, 0, 0, 0, 0, 0))
+
+                var totalAnimMs = 0L
+                val defaultDelay = (1000 / fps).coerceAtLeast(33)
+                for (i in frames.indices) {
+                    val (chunkBytes, curTs) = frames[i]
+                    val nextTs = if (i + 1 < frames.size) timestamps[i + 1] else max(clipMs.toInt(), curTs + defaultDelay)
+                    val delay = (nextTs - curTs).coerceIn(20, 5000)
+                    totalAnimMs += delay
+                    val header = ByteArray(16)
+                    writeUInt24LE(header, 6, STICKER_SIZE - 1)
+                    writeUInt24LE(header, 9, STICKER_SIZE - 1)
+                    writeUInt24LE(header, 12, delay)
+                    header[15] = if (anyAlpha) 0x03 else 0x02
+                    val anmf = ByteArray(16 + chunkBytes.size)
+                    System.arraycopy(header, 0, anmf, 0, 16)
+                    System.arraycopy(chunkBytes, 0, anmf, 16, chunkBytes.size)
+                    writeChunk(body, "ANMF", anmf)
+                }
+                writeChunk(body, "EXIF", buildExifPayload(packName, author, opts.soundSha256Base64))
+                val muxed = wrapRiff(body.toByteArray())
+                if (muxed.size <= payloadBudget + 32_768 || isLast) {
+                    onLog?.invoke("Figurinha 512×512 pronta: ${muxed.size / 1024} KB (${frames.size} quadros @ $fps fps)")
+                    return EncodedSticker(muxed, true, totalAnimMs, frames.size)
+                }
+            }
+            throw IllegalStateException("Não foi possível comprimir a figurinha animada.")
+        } finally {
+            runCatching { framedBmp.recycle() }
         }
     }
 
@@ -568,7 +1043,7 @@ object WebpStickerEncoder {
 
     /**
      * Re-tags an existing WebP sticker with the `sound-sha256` hash of the Ogg/Opus audio file
-     * and the 🔊 emoji in its EXIF block (same as kuebot's `tagSoundSticker`).
+     * and the 🔊 emoji in its EXIF block.
      */
     @JvmStatic
     fun tagSoundSticker(
@@ -595,237 +1070,20 @@ object WebpStickerEncoder {
         retriever.setDataSource(file.absolutePath)
     }
 
-    private fun extractAnimatedFrames(
-        file: File,
-        opts: StickerOptions,
-        onLog: ((String) -> Unit)?
-    ): ExtractedFrames {
-        if (isGifFileHeader(file)) {
-            extractGifFrames(file, opts, onLog)?.let { return it }
-        }
-
-        // Primary path: Hardware GPU sequential MediaExtractor + MediaCodec decoder (exact presentation timestamps, zero B-frame/VFR stutter!)
-        val requestedMaxMs = opts.durationMs.coerceIn(300L, MAX_SOUND_LONG_ANIM_DURATION_MS)
-        val hwTargetFps = if (requestedMaxMs <= 5_500L) 18 else 16
-        HardwareVideoFrameDecoder.decodeSequentialFrames(
-            videoFile = file,
-            startMs = opts.startMs.coerceAtLeast(0L),
-            maxDurationMs = requestedMaxMs,
-            targetFps = hwTargetFps,
-            maxFrames = MAX_EXTRACTED_FRAMES
-        ) { rawBmp ->
-            frameBitmap512(
-                source = rawBmp,
-                fitMode = opts.fitMode,
-                isOpaqueVideo = true,
-                caption = opts.caption,
-                captionColor = opts.captionColor
-            )
-        }?.let { hw ->
-            onLog?.invoke(
-                "Decodificado via GPU: ${hw.frames.size} quadros fluidos (${hw.clipDurationMs / 1000f}s)..."
-            )
-            return ExtractedFrames(
-                bitmaps = hw.frames,
-                totalDurationMs = hw.clipDurationMs,
-                timestampsMs = hw.timestampsMs
-            )
-        }
-
-        val retriever = MediaMetadataRetriever()
-        try {
-            setRetrieverDataSource(retriever, file)
-            val rawDurationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull() ?: 3_000L
-            val startMs = opts.startMs.coerceIn(0L, max(0L, rawDurationMs - 200L))
-            val availableMs = max(300L, rawDurationMs - startMs)
-            val requestedMs = opts.durationMs.coerceIn(300L, MAX_ANIM_DURATION_MS)
-            val clipDurationMs = min(requestedMs, availableMs)
-
-            val targetFps = when {
-                clipDurationMs <= 4_200L -> 18
-                clipDurationMs <= 6_800L -> 15
-                else -> 12
-            }
-            val frameIntervalMs = (1000.0 / targetFps).roundToInt().coerceIn(55, 120)
-            val totalFrames = (clipDurationMs / frameIntervalMs).toInt().coerceIn(2, MAX_EXTRACTED_FRAMES)
-
-            onLog?.invoke(
-                "Extraindo $totalFrames quadros 512×512 (${(clipDurationMs / 1000f)}s @ $targetFps fps)..."
-            )
-
-            val bitmaps = ArrayList<Bitmap>(totalFrames)
-
-            // Fast & smooth API 28+ single-pass batch frame decoder (avoids keyframe seek stutter!)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                runCatching {
-                    val videoFrameCount = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)
-                        ?.toIntOrNull() ?: 0
-                    if (videoFrameCount >= 4 && rawDurationMs > 300L) {
-                        val firstIdx = ((startMs.toDouble() / rawDurationMs) * videoFrameCount)
-                            .toInt().coerceIn(0, videoFrameCount - 2)
-                        val endIdx = (((startMs + clipDurationMs).toDouble() / rawDurationMs) * videoFrameCount)
-                            .toInt().coerceIn(firstIdx + 1, videoFrameCount)
-                        val spanCount = (endIdx - firstIdx).coerceAtLeast(1)
-
-                        // Decode in small sequential batches of up to 16 frames to keep peak RAM low (supports full 10s @ 30fps)
-                        if (spanCount <= 420) {
-                            val wantedIndices = IntArray(totalFrames) { f ->
-                                (firstIdx + (f.toLong() * spanCount / totalFrames).toInt())
-                                    .coerceIn(firstIdx, endIdx - 1)
-                            }.distinct()
-
-                            var cursor = firstIdx
-                            var nextWantedPos = 0
-                            while (cursor < endIdx && nextWantedPos < wantedIndices.size) {
-                                val batchSize = min(16, endIdx - cursor)
-                                val batch = retriever.getFramesAtIndex(cursor, batchSize)
-                                for (bIdx in batch.indices) {
-                                    val absIdx = cursor + bIdx
-                                    val rawBmp = batch[bIdx]
-                                    if (nextWantedPos < wantedIndices.size && absIdx == wantedIndices[nextWantedPos]) {
-                                        val framed = frameBitmap512(
-                                            source = rawBmp,
-                                            fitMode = opts.fitMode,
-                                            isOpaqueVideo = true,
-                                            caption = opts.caption,
-                                            captionColor = opts.captionColor
-                                        )
-                                        if (framed !== rawBmp) rawBmp.recycle()
-                                        bitmaps.add(framed)
-                                        nextWantedPos++
-                                    } else {
-                                        rawBmp.recycle()
-                                    }
-                                }
-                                cursor += batchSize
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Fallback: timestamp-based extraction if batch index metadata wasn't available
-            if (bitmaps.size < 2) {
-                bitmaps.forEach { runCatching { it.recycle() } }
-                bitmaps.clear()
-                for (f in 0 until totalFrames) {
-                    val frameTimeMs = startMs + (f.toLong() * clipDurationMs / totalFrames)
-                    val timeUs = frameTimeMs * 1000L
-                    val rawFrame = decodeRetrieverFrameAt(retriever, timeUs) ?: continue
-
-                    val framed = frameBitmap512(
-                        source = rawFrame,
-                        fitMode = opts.fitMode,
-                        isOpaqueVideo = true,
-                        caption = opts.caption,
-                        captionColor = opts.captionColor
-                    )
-                    if (framed !== rawFrame) rawFrame.recycle()
-                    bitmaps.add(framed)
-                }
-            }
-
-            // Fallback: if timestamp seeking yielded < 2 frames on a short GIF/MP4, extract by frame index (API 28+)
-            if (bitmaps.size < 2 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                runCatching {
-                    val count = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)
-                        ?.toIntOrNull()?.coerceIn(2, MAX_EXTRACTED_FRAMES) ?: 12
-                    val step = max(1, count / min(count, 20))
-                    var idx = 0
-                    while (idx < count && bitmaps.size < 20) {
-                        val rawFrame = runCatching { retriever.getFrameAtIndex(idx) }.getOrNull()
-                        if (rawFrame != null) {
-                            val framed = frameBitmap512(
-                                source = rawFrame,
-                                fitMode = opts.fitMode,
-                                isOpaqueVideo = true,
-                                caption = opts.caption,
-                                captionColor = opts.captionColor
-                            )
-                            if (framed !== rawFrame) rawFrame.recycle()
-                            bitmaps.add(framed)
-                        }
-                        idx += step
-                    }
-                }
-            }
-
-            if (bitmaps.isNotEmpty()) {
-                return ExtractedFrames(bitmaps, clipDurationMs)
-            }
-        } catch (t: Throwable) {
-            onLog?.invoke("Aviso MediaMetadataRetriever (${t.message}), tentando decodificador GIF...")
-        } finally {
-            runCatching { retriever.release() }
-        }
-
-        extractGifFrames(file, opts, onLog)?.let { return it }
-        decodeOrientedBitmap(file)?.let { bmp ->
-            val framed = frameBitmap512(
-                source = bmp,
-                fitMode = opts.fitMode,
-                isOpaqueVideo = false,
-                caption = opts.caption,
-                captionColor = opts.captionColor
-            )
-            if (framed !== bmp) bmp.recycle()
-            return ExtractedFrames(listOf(framed), 1000L)
-        }
-        throw IllegalStateException("Formato de vídeo ou GIF não suportado.")
-    }
-
     private fun decodeRetrieverFrameAt(retriever: MediaMetadataRetriever, timeUs: Long): Bitmap? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             runCatching {
-                // Use 1280x1280 max box so 9:16 vertical videos stay >= 720x1280 (never downscaled below 512px before cropping!)
                 retriever.getScaledFrameAtTime(
                     timeUs,
                     MediaMetadataRetriever.OPTION_CLOSEST,
-                    1280,
-                    1280
+                    1024,
+                    1024
                 )
             }.getOrNull()?.let { return it }
         }
         return runCatching {
             retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
                 ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-        }.getOrNull()
-    }
-
-    @Suppress("DEPRECATION")
-    private fun extractGifFrames(
-        file: File,
-        opts: StickerOptions,
-        onLog: ((String) -> Unit)?
-    ): ExtractedFrames? {
-        return runCatching {
-            val movie = FileInputStream(file).use { Movie.decodeStream(it) } ?: return null
-            if (movie.width() <= 0 || movie.height() <= 0) return null
-            val rawDuration = movie.duration().takeIf { it > 0 } ?: 2_000
-            val clipDuration = min(opts.durationMs.toInt().coerceAtMost(MAX_ANIM_DURATION_MS.toInt()), max(400, rawDuration))
-            val intervalMs = 100
-            val totalFrames = (clipDuration / intervalMs).coerceIn(2, MAX_EXTRACTED_FRAMES)
-            onLog?.invoke("Decodificando GIF: $totalFrames quadros (${clipDuration / 1000f}s)...")
-
-            val bitmaps = ArrayList<Bitmap>(totalFrames)
-            for (i in 0 until totalFrames) {
-                val rawBmp = Bitmap.createBitmap(movie.width(), movie.height(), Bitmap.Config.ARGB_8888)
-                val canvas = Canvas(rawBmp)
-                canvas.drawColor(Color.TRANSPARENT)
-                movie.setTime(((opts.startMs.toInt() + i * intervalMs) % max(1, rawDuration)))
-                movie.draw(canvas, 0f, 0f)
-                val framed = frameBitmap512(
-                    source = rawBmp,
-                    fitMode = opts.fitMode,
-                    isOpaqueVideo = false,
-                    caption = opts.caption,
-                    captionColor = opts.captionColor
-                )
-                if (framed !== rawBmp) rawBmp.recycle()
-                bitmaps.add(framed)
-            }
-            if (bitmaps.isEmpty()) null else ExtractedFrames(bitmaps, clipDuration.toLong())
         }.getOrNull()
     }
 
@@ -876,76 +1134,6 @@ object WebpStickerEncoder {
         return rotated
     }
 
-    private fun frameBitmap512(
-        source: Bitmap,
-        fitMode: FitMode,
-        isOpaqueVideo: Boolean,
-        caption: String,
-        captionColor: Int
-    ): Bitmap {
-        val target = Bitmap.createBitmap(STICKER_SIZE, STICKER_SIZE, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(target)
-
-        val srcW = source.width.toFloat().coerceAtLeast(1f)
-        val srcH = source.height.toFloat().coerceAtLeast(1f)
-
-        val matrix = Matrix()
-        when (fitMode) {
-            FitMode.STRETCH -> {
-                matrix.postScale(STICKER_SIZE / srcW, STICKER_SIZE / srcH)
-            }
-            FitMode.CONTAIN -> {
-                val scale = min(STICKER_SIZE / srcW, STICKER_SIZE / srcH)
-                val dx = (STICKER_SIZE - srcW * scale) / 2f
-                val dy = (STICKER_SIZE - srcH * scale) / 2f
-                matrix.postScale(scale, scale)
-                matrix.postTranslate(dx, dy)
-            }
-            FitMode.CROP, FitMode.CIRCLE -> {
-                val scale = max(STICKER_SIZE / srcW, STICKER_SIZE / srcH)
-                val dx = (STICKER_SIZE - srcW * scale) / 2f
-                val dy = (STICKER_SIZE - srcH * scale) / 2f
-                matrix.postScale(scale, scale)
-                matrix.postTranslate(dx, dy)
-            }
-        }
-
-        val needsAlpha = when (fitMode) {
-            FitMode.CIRCLE -> true
-            FitMode.CONTAIN -> true
-            FitMode.CROP, FitMode.STRETCH -> !isOpaqueVideo && source.hasAlpha()
-        }
-
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        if (fitMode == FitMode.CIRCLE) {
-            canvas.drawColor(Color.TRANSPARENT)
-            val shader = BitmapShader(source, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-            shader.setLocalMatrix(matrix)
-            paint.shader = shader
-            val radius = STICKER_SIZE / 2f
-            canvas.drawCircle(radius, radius, radius, paint)
-            paint.shader = null
-        } else {
-            if (needsAlpha) {
-                canvas.drawColor(Color.TRANSPARENT)
-            } else {
-                canvas.drawColor(Color.BLACK)
-            }
-            canvas.drawBitmap(source, matrix, paint)
-        }
-
-        if (caption.isNotBlank()) {
-            drawMemeCaption(canvas, caption.trim(), captionColor)
-        }
-
-        target.setHasAlpha(needsAlpha)
-        return target
-    }
-
-    /**
-     * Draws a meme-style caption with thick black/white outline at the bottom of the 512x512 canvas
-     * (same visual style as kuebot's `captionOverlay`).
-     */
     private fun drawMemeCaption(canvas: Canvas, text: String, fillColor: Int) {
         val maxWidth = STICKER_SIZE - 32f
         val maxLines = 3
@@ -1022,7 +1210,7 @@ object WebpStickerEncoder {
         return lines
     }
 
-    private fun compressSingleWebp(bitmap: Bitmap, quality: Int): ByteArray {
+    private fun compressSingleWebpFallback(bitmap: Bitmap, quality: Int): ByteArray {
         val out = ByteArrayOutputStream(32_768)
         val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Bitmap.CompressFormat.WEBP_LOSSY
@@ -1036,20 +1224,6 @@ object WebpStickerEncoder {
 
     private class FrameBitstream(val bytes: ByteArray, val hasAlpha: Boolean)
 
-    private class AnmfFramePayload(
-        val bytes: ByteArray,
-        val hasAlpha: Boolean,
-        val x: Int,
-        val y: Int,
-        val width: Int,
-        val height: Int,
-        val delayMs: Int
-    )
-
-    /**
-     * Extracts the raw `ALPH` + `VP8 ` / `VP8L` chunk stream from a single-frame WebP file.
-     * Carefully handles odd-sized chunks at EOF where `libwebp` omits the trailing pad byte.
-     */
     private fun extractFrameBitstream(singleWebp: ByteArray): FrameBitstream? {
         if (singleWebp.size < 20) return null
         val out = ByteArrayOutputStream(singleWebp.size + 4)
@@ -1080,52 +1254,6 @@ object WebpStickerEncoder {
         }
         if (!hasImage || out.size() == 0) return null
         return FrameBitstream(out.toByteArray(), hasAlpha)
-    }
-
-    private fun muxAnimatedWebp(
-        frames: List<AnmfFramePayload>,
-        hasAlpha: Boolean,
-        packName: String,
-        author: String,
-        soundSha256Base64: String?
-    ): ByteArray {
-        val body = ByteArrayOutputStream(frames.sumOf { it.bytes.size + 32 } + 512)
-        body.write("WEBP".toByteArray(Charsets.US_ASCII))
-
-        // VP8X: Animation (0x02) | EXIF (0x08) | optional Alpha (0x10)
-        val vp8xPayload = ByteArray(10)
-        vp8xPayload[0] = (0x02 or 0x08 or (if (hasAlpha) 0x10 else 0)).toByte()
-        writeUInt24LE(vp8xPayload, 4, STICKER_SIZE - 1)
-        writeUInt24LE(vp8xPayload, 7, STICKER_SIZE - 1)
-        writeChunk(body, "VP8X", vp8xPayload)
-
-        // ANIM: BGRA background color (0x00000000 as in libwebp WebPAnimEncoder) + infinite loop (0)
-        val animPayload = byteArrayOf(0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
-        writeChunk(body, "ANIM", animPayload)
-
-        // ANMF chunks with even-aligned (x/2, y/2) sub-rectangle delta support and deduplicated delays
-        for (frame in frames) {
-            val anmfHeader = ByteArray(16)
-            writeUInt24LE(anmfHeader, 0, (frame.x / 2).coerceAtLeast(0))
-            writeUInt24LE(anmfHeader, 3, (frame.y / 2).coerceAtLeast(0))
-            writeUInt24LE(anmfHeader, 6, (frame.width - 1).coerceIn(0, STICKER_SIZE - 1))
-            writeUInt24LE(anmfHeader, 9, (frame.height - 1).coerceIn(0, STICKER_SIZE - 1))
-            writeUInt24LE(anmfHeader, 12, frame.delayMs.coerceIn(20, 5000))
-            // Bit 1 (0x02) = NO_BLEND; Bit 0 (0x01) = DISPOSE_BACKGROUND only when full-frame transparent
-            val isFullFrameAlpha = (frame.hasAlpha || hasAlpha) &&
-                frame.x == 0 && frame.y == 0 && frame.width == STICKER_SIZE && frame.height == STICKER_SIZE
-            anmfHeader[15] = if (isFullFrameAlpha) 0x03 else 0x02
-
-            val anmfPayload = ByteArray(16 + frame.bytes.size)
-            System.arraycopy(anmfHeader, 0, anmfPayload, 0, 16)
-            System.arraycopy(frame.bytes, 0, anmfPayload, 16, frame.bytes.size)
-            writeChunk(body, "ANMF", anmfPayload)
-        }
-
-        // EXIF metadata chunk
-        writeChunk(body, "EXIF", buildExifPayload(packName, author, soundSha256Base64))
-
-        return wrapRiff(body.toByteArray())
     }
 
     @JvmStatic

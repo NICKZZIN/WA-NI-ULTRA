@@ -3,11 +3,11 @@
 Módulo Xposed completo para **WhatsApp** e **WhatsApp Business** (via LSPosed / Vector / YukiHookAPI 1.5), **100% gratuito**, **100% traduzido em Português** e com **Bot de Figurinhas e Áudio integrado** — sem chaves de API externas, sem pareamento e sem planos pagos.
 
 - **Telegram:** [@NickC137](https://t.me/NickC137)
-- **Versão atual:** `1.8.5`
+- **Versão atual:** `1.8.6`
 
 ---
 
-## Principais Novidades (v1.8.5)
+## Principais Novidades (v1.8.6)
 
 ### 1. Bot Sob Demanda (0% Bateria em Repouso) + Sessão Blindada + Atalhos `/s` e `/ss`
 - **Motor Sob Demanda com Hibernação Automática:** o Xposed vigia o chat com `0%` de gasto de bateria e **só acorda o motor Baileys no exato momento em que um comando é enviado**, voltando a hibernar automaticamente 90s após o envio (`0 MB` de RAM e `0%` de bateria parada!).
@@ -19,7 +19,9 @@ Módulo Xposed completo para **WhatsApp** e **WhatsApp Business** (via LSPosed /
 - **Suporte Completo a Álbuns do WhatsApp + 2 Botões na Barra de Reações:**
   - Os comandos **`/fig`** e **`/figsom`** reconhecem **Álbuns de Mídia** (4+ fotos/vídeos agrupados): basta responder ao álbum no chat ou enviar o álbum com o comando na legenda (com reações progressivas `⏳` › `2️⃣`..`🔟` › `✅`/`🔊`).
   - Ao segurar o dedo em qualquer mídia única **ou em álbuns**, aparecem **2 botões compactos** logo abaixo dos emojis de reação: **`Figurinha`** (para fotos, GIFs e vídeos sem som) e **`Fig. c/ Som`** (para vídeos com áudio embutido 🔊).
-- **Fluidez de Vídeo por GPU (`MediaCodec` + `EGL14` / `GLES20`) + Qualidade 512×512 (`15–18 FPS` / `q=90`):** decodificação sequencial via hardware preservando os timestamps exatos (`presentationTimeUs`) para movimentos suaves de pessoas e animais, somada ao áudio Ogg/Opus 48 kHz 64 kbps VBR (teto próprio de `256 KB` independente dos `500 KB` do `.webp`).
+- **Qualidade Ultra HD Nível Nickzzap (`libwebp 1.5.0` Nativo C/NEON + Limite Real `1 MB` + até `60s` @ `30 FPS`):**
+  - Motor nativo `WebPAnimEncoder` (`libwebp 1.5.0`) com busca binária em 22 níveis monotônicos (até **30 FPS em 512×512**), filtro espacial-temporal 3D estilo `hqdn3d` (zera ruído de câmera no fundo para gastar todo o bitrate no movimento) e orçamento real de **`1 MB`** (`990 KB` WebP + até `256 KB` de áudio Opus 48 kHz VBR adaptativo 64/48/36 kbps sincronizado via `PTS - STARTPTS` por até **60 segundos**).
+  - Pipeline 100% em streaming (1 único `Bitmap` reutilizado na GPU + decodificação/criptografia em blocos de `16–24 KB`), eliminando picos no heap Java de `256 MB` do WhatsApp (`OutOfMemoryError`).
 - **Chave Liga/Desliga Simples no Painel:** ative ou desative apenas as figurinhas com som (`/figsom` e `Fig. c/ Som`) com 1 toque quando desejar, mantendo `/fig` ativo normalmente.
 - **Comandos no WhatsApp com prefixo `/` (funcionam na legenda da foto/vídeo/álbum ou respondendo/marcando a mídia):**
   - **`/fig`** — transforma foto, GIF ou vídeo (padrão 6s, até 10s) em figurinha 512×512 com metadados EXIF personalizados (Pacote e Autor) e envia direto na conversa.

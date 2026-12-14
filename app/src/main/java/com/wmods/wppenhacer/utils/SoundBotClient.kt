@@ -7,8 +7,10 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import kotlin.math.min
 
 /**
  * Raw TCP loopback client for the On-Demand Baileys Sticker & Sound-Sticker daemon (`127.0.0.1:39871`).
@@ -146,21 +148,34 @@ object SoundBotClient {
         packName: String,
         author: String
     ): SendResult {
-        val payload = JSONObject().apply {
-            put("chatJid", chatJid)
-            put("isSelfChat", isSelfChat)
-            if (!keyId.isNullOrBlank()) put("keyId", keyId)
-            put("webpBase64", Base64.encodeToString(webpBytes, Base64.NO_WRAP))
-            put("isAnimated", isAnimated)
-            put("packName", packName)
-            put("author", author)
-        }.toString()
+        val prefix = buildString(256) {
+            append("{\"chatJid\":")
+            append(JSONObject.quote(chatJid))
+            append(",\"isSelfChat\":")
+            append(isSelfChat)
+            if (!keyId.isNullOrBlank()) {
+                append(",\"keyId\":")
+                append(JSONObject.quote(keyId))
+            }
+            append(",\"isAnimated\":")
+            append(isAnimated)
+            append(",\"packName\":")
+            append(JSONObject.quote(packName))
+            append(",\"author\":")
+            append(JSONObject.quote(author))
+            append(",\"webpBase64\":\"")
+        }.toByteArray(Charsets.UTF_8)
+        val suffix = "\"}".toByteArray(Charsets.UTF_8)
+        val contentLength = prefix.size.toLong() + base64Len(webpBytes.size) + suffix.size
 
-        val resp = rawHttpRequest("POST", "/send-sticker", payload, 3500, 65_000)
-            ?: return SendResult(
-                ok = false,
-                error = "Não foi possível acordar o motor do bot. Abra o WA-NI-ULTRA › Painel do Bot e verifique a conexão."
-            )
+        val resp = rawHttpStreamingPost("/send-sticker", contentLength, 3500, 75_000) { out ->
+            out.write(prefix)
+            writeStreamedBase64(out, webpBytes)
+            out.write(suffix)
+        } ?: return SendResult(
+            ok = false,
+            error = "Não foi possível acordar o motor do bot. Abra o WA-NI-ULTRA › Painel do Bot e verifique a conexão."
+        )
         val json = runCatching { JSONObject(resp.second) }.getOrNull()
             ?: return SendResult(ok = false, error = "Resposta inválida do motor do bot.")
         return if (json.optBoolean("ok", false)) {
@@ -182,29 +197,106 @@ object SoundBotClient {
         packName: String,
         author: String
     ): SendResult {
-        val payload = JSONObject().apply {
-            put("chatJid", chatJid)
-            put("isSelfChat", isSelfChat)
-            if (!keyId.isNullOrBlank()) put("keyId", keyId)
-            put("webpBase64", Base64.encodeToString(webpBytes, Base64.NO_WRAP))
-            put("opusBase64", Base64.encodeToString(opusBytes, Base64.NO_WRAP))
-            put("durationMs", durationMs)
-            put("isAnimated", isAnimated)
-            put("packName", packName)
-            put("author", author)
-        }.toString()
+        val prefix = buildString(256) {
+            append("{\"chatJid\":")
+            append(JSONObject.quote(chatJid))
+            append(",\"isSelfChat\":")
+            append(isSelfChat)
+            if (!keyId.isNullOrBlank()) {
+                append(",\"keyId\":")
+                append(JSONObject.quote(keyId))
+            }
+            append(",\"durationMs\":")
+            append(durationMs)
+            append(",\"isAnimated\":")
+            append(isAnimated)
+            append(",\"packName\":")
+            append(JSONObject.quote(packName))
+            append(",\"author\":")
+            append(JSONObject.quote(author))
+            append(",\"webpBase64\":\"")
+        }.toByteArray(Charsets.UTF_8)
+        val mid = "\",\"opusBase64\":\"".toByteArray(Charsets.UTF_8)
+        val suffix = "\"}".toByteArray(Charsets.UTF_8)
+        val contentLength = prefix.size.toLong() +
+            base64Len(webpBytes.size) +
+            mid.size +
+            base64Len(opusBytes.size) +
+            suffix.size
 
-        val resp = rawHttpRequest("POST", "/send-sound-sticker", payload, 3500, 65_000)
-            ?: return SendResult(
-                ok = false,
-                error = "Não foi possível acordar o motor do bot. Abra o WA-NI-ULTRA › Painel do Bot e verifique a conexão."
-            )
+        val resp = rawHttpStreamingPost("/send-sound-sticker", contentLength, 3500, 85_000) { out ->
+            out.write(prefix)
+            writeStreamedBase64(out, webpBytes)
+            out.write(mid)
+            writeStreamedBase64(out, opusBytes)
+            out.write(suffix)
+        } ?: return SendResult(
+            ok = false,
+            error = "Não foi possível acordar o motor do bot. Abra o WA-NI-ULTRA › Painel do Bot e verifique a conexão."
+        )
         val json = runCatching { JSONObject(resp.second) }.getOrNull()
             ?: return SendResult(ok = false, error = "Resposta inválida do motor do bot.")
         return if (json.optBoolean("ok", false)) {
             SendResult(ok = true, messageId = json.optString("messageId", ""))
         } else {
             SendResult(ok = false, error = json.optString("error", "Falha no envio da figurinha sonora"))
+        }
+    }
+
+    private fun base64Len(rawBytes: Int): Long =
+        if (rawBytes <= 0) 0L else ((rawBytes.toLong() + 2L) / 3L) * 4L
+
+    /**
+     * Encodes [raw] as `Base64.NO_WRAP` in 24 KB (`3 * 8192`) chunks directly to [out],
+     * using < 40 KB of Java heap instead of ~12 MB of temporary JSON/Base64 strings inside `com.whatsapp`.
+     */
+    private fun writeStreamedBase64(out: OutputStream, raw: ByteArray) {
+        if (raw.isEmpty()) return
+        val chunkMultOf3 = 24 * 1024 // 24,576 is divisible by 3 -> zero mid-stream '=' padding!
+        var offset = 0
+        while (offset < raw.size) {
+            val len = min(chunkMultOf3, raw.size - offset)
+            val encodedChunk = Base64.encode(raw, offset, len, Base64.NO_WRAP)
+            out.write(encodedChunk)
+            offset += len
+        }
+    }
+
+    private fun rawHttpStreamingPost(
+        path: String,
+        contentLength: Long,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        writeBody: (OutputStream) -> Unit
+    ): Pair<Int, String>? {
+        return try {
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress(HOST, PORT), connectTimeoutMs)
+                sock.soTimeout = readTimeoutMs
+                val header = buildString(192) {
+                    append("POST $path HTTP/1.1\r\n")
+                    append("Host: $HOST:$PORT\r\n")
+                    append("Connection: close\r\n")
+                    append("Content-Type: application/json; charset=utf-8\r\n")
+                    append("Content-Length: $contentLength\r\n\r\n")
+                }
+                val out = sock.getOutputStream()
+                out.write(header.toByteArray(Charsets.UTF_8))
+                writeBody(out)
+                out.flush()
+
+                val rawResp = readAllBytes(sock.getInputStream())
+                val rawStr = String(rawResp, Charsets.UTF_8)
+                val splitIdx = rawStr.indexOf("\r\n\r\n")
+                if (splitIdx < 0) return null
+                val headPart = rawStr.substring(0, splitIdx)
+                val bodyPart = rawStr.substring(splitIdx + 4)
+                val statusLine = headPart.lineSequence().firstOrNull().orEmpty()
+                val code = statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: 500
+                Pair(code, bodyPart)
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 

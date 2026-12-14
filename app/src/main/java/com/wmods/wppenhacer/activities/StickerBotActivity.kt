@@ -605,8 +605,8 @@ class StickerBotActivity : BaseActivity() {
                 var finalWebpBytes = encoded.webpBytes
 
                 if (isVideo && !isGif && withSound) {
-                    val maxAudioMs = if (encoded.isAnimated && encoded.durationMs > 200L) {
-                        (encoded.durationMs - 30L).coerceAtLeast(200L)
+                    val maxAudioMs = if (encoded.isAnimated && encoded.durationMs > 250L) {
+                        encoded.durationMs.coerceAtLeast(300L)
                     } else {
                         WebpStickerEncoder.DEFAULT_SOUND_ANIM_DURATION_MS
                     }
