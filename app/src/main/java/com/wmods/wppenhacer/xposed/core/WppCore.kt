@@ -377,7 +377,7 @@ object WppCore {
 
     @JvmStatic
     fun getConversationDelegate(): Any? {
-        return mConversationDelegate
+        return mConversationDelegateRef?.get()
     }
 
     val homeActivityClass: Class<*> by lazy {

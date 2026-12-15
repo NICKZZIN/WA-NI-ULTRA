@@ -4,7 +4,7 @@
 * Fixed `OutOfMemoryError` (`256 MB` Java Heap exhaustion while scrolling/opening WhatsApp chats):
   - Fixed `WeakHashMap` key-in-value strong reference cycles in `AntiRevoke.kt` (`ensureStickyRevokedWatcher`) and `ShowEditMessage.kt` (`ensureStickyEditEmoji`), where storing `TextWatcher` closures capturing `dateTextView`/`textView` inside `ReflectionUtils.additionalFields` pinned every opened `Conversation` Activity and its media `Bitmap`s in RAM forever
   - Added automatic `ReflectionUtils.clearAllAdditionalInstanceFields(activity)` and `WppCore.mCurrentActivity = null` in `WaCallback.onActivityDestroyed` (also freeing `AboutContactPicker` & `DeletedBackupViewer` Activity controllers immediately on close)
-  - Changed `WppCore.mConversationDelegate` to a `WeakReference` cleared on `Conversation.onDestroy`
+  - Changed `WppCore.getConversationDelegate()` (`mConversationDelegateRef`) to a `WeakReference` cleared on `Conversation.onDestroy`
   - Changed `ConversationItemListener` to hook `ConversationAdapter.getView` once per adapter class (preventing stacked `HookBridge`/`LibXposedHookApi` trampolines across chat opens)
 
 [STICKER BOT & UPDATER FIXES]
