@@ -2904,26 +2904,42 @@ object Unobfuscator {
         }
     }
 
+    private fun findConversationsHeightMethodData(classLoader: ClassLoader): MethodData {
+        val convClass = findFirstClassUsingName(
+            classLoader,
+            StringMatchType.EndsWith,
+            ".ConversationsFragment"
+        )
+        return generateSequence(convClass) { it.superclass }
+            .takeWhile { it.name.contains("ConversationsFragment") }
+            .firstNotNullOfOrNull { clazz ->
+                val clsData = bridge.getClassData(clazz.name) ?: return@firstNotNullOfOrNull null
+                val candidates = clsData.findMethod {
+                    matcher {
+                        returnType = "int"
+                        paramCount = 0
+                    }
+                }.filter { !Modifier.isStatic(it.modifiers) && !Modifier.isAbstract(it.modifiers) }
+
+                candidates.firstOrNull { m ->
+                    m.usingNumbers.any { n ->
+                        n.bitWidth == 32 &&
+                            ((n.intValue() ushr 24) == 0x7F) &&
+                            (((n.intValue() ushr 16) and 0xFF) == 0x07)
+                    }
+                } ?: candidates.firstOrNull { Modifier.isPrivate(it.modifiers) }
+            } ?: throw RuntimeException("ConversationsFragment height calculation method not found")
+    }
+
     @JvmStatic
     @Throws(Exception::class)
     fun loadFilterDimenId(classLoader: ClassLoader): Int {
         return UnobfuscatorCache.getInstance().getNumber(classLoader) {
-            val methodData = bridge.findClass {
-                matcher {
-                    className(".ConversationsFragment", StringMatchType.EndsWith)
-                }
-            }.findMethod {
-                matcher {
-                    returnType = "int"
-                    paramCount = 0
-                    modifiers = Modifier.PRIVATE
-                }
-            }.firstOrNull() ?: throw Exception("ConversationsFragment A00 method not found")
-
+            val methodData = findConversationsHeightMethodData(classLoader)
             val dimenId = methodData.usingNumbers.filter { it.bitWidth == 32 }.map { it.intValue() }
                 .firstOrNull { idInt ->
-                (idInt ushr 24) == 0x7F && ((idInt ushr 16) and 0xFF) == 0x07
-            } ?: throw Exception("Filter dimen ID not found in ConversationsFragment")
+                    (idInt ushr 24) == 0x7F && ((idInt ushr 16) and 0xFF) == 0x07
+                } ?: throw Exception("Filter dimen ID not found in ConversationsFragment hierarchy")
             dimenId
         }.toInt()
     }
@@ -2938,29 +2954,21 @@ object Unobfuscator {
                     usingNumbers(value)
                     modifiers = Modifier.PUBLIC or Modifier.STATIC
                 }
-            }.firstOrNull() ?: throw RuntimeException("ChatFilterView method not found")
+            }.firstOrNull() ?: bridge.findMethod {
+                matcher {
+                    usingNumbers(value)
+                }
+            }.firstOrNull { it.paramCount > 0 }
+                ?: throw RuntimeException("ChatFilterView method not found")
             return@getMethod method.getMethodInstance(classLoader)
         }
     }
-
 
     @JvmStatic
     @Throws(Exception::class)
     fun loadConversationsHeightMethod(classLoader: ClassLoader): Method {
         return UnobfuscatorCache.getInstance().getMethod(classLoader) {
-            val methodData = bridge.findClass {
-                matcher {
-                    className(".ConversationsFragment", StringMatchType.EndsWith)
-                }
-            }.findMethod {
-                matcher {
-                    returnType = "int"
-                    paramCount = 0
-                    modifiers = Modifier.PRIVATE
-                }
-            }.firstOrNull()
-                ?: throw RuntimeException("ConversationsFragment height calculation method not found")
-            return@getMethod methodData.getMethodInstance(classLoader)
+            return@getMethod findConversationsHeightMethodData(classLoader).getMethodInstance(classLoader)
         }
     }
 
@@ -2968,20 +2976,23 @@ object Unobfuscator {
     @Throws(Exception::class)
     fun loadConversationsUpdateLayoutMethod(classLoader: ClassLoader): Method {
         return UnobfuscatorCache.getInstance().getMethod(classLoader) {
-            val classData = bridge.findClass {
-                matcher {
-                    className(".ConversationsFragment", StringMatchType.EndsWith)
-                }
-            }
-            val methodData = classData.findMethod {
-                matcher {
-                    paramCount = 1
-                    paramTypes(classData.first().name)
-                    returnType = "void"
-                    modifiers = Modifier.PUBLIC or Modifier.STATIC
-                }
-            }.firstOrNull()
-                ?: throw RuntimeException("ConversationsFragment update layout method not found")
+            val convClass = findFirstClassUsingName(
+                classLoader,
+                StringMatchType.EndsWith,
+                ".ConversationsFragment"
+            )
+            val methodData = generateSequence(convClass) { it.superclass }
+                .takeWhile { it.name.contains("ConversationsFragment") }
+                .firstNotNullOfOrNull { clazz ->
+                    bridge.getClassData(clazz.name)?.findMethod {
+                        matcher {
+                            paramCount = 1
+                            paramTypes(clazz.name)
+                            returnType = "void"
+                            modifiers = Modifier.PUBLIC or Modifier.STATIC
+                        }
+                    }?.firstOrNull()
+                } ?: throw RuntimeException("ConversationsFragment update layout method not found")
             return@getMethod methodData.getMethodInstance(classLoader)
         }
     }

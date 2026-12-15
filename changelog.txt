@@ -1,10 +1,12 @@
-[WA-NI-ULTRA 1.8.9]
+[WA-NI-ULTRA 1.9.0]
 
-[ULTRA-FAST 1-PASS SOUND & ANIMATED STICKER ENGINE — NICKZZAP 1:1 PARITY]
-* Rewrote `WebpNativeBridge.cpp` & `WebpStickerEncoder.kt` to match `NICKZZAP`'s exact `-vcodec libwebp` YUV420 intra `ANMF` pipeline:
-  - **1-Pass GPU Hardware Decode:** videos are now decoded via GPU (`MediaCodec` + `EGL14`) **ONLY ONCE** into a buffered `YUV420` (`I420`) disk frame cache (`~2 MB` flat Java heap), eliminating 5–8 repeated hardware decode passes and `SurfaceTexture` timeouts (`awaitNewImage` widened to `1200 ms`)
-  - **Direct Native `YUV420` `WebPEncode` (`use_argb = 0`) + `WebPMux` `ANMF`:** replaced slow 4-candidate `WebPAnimEncoder` (`ALPH` chunk overhead + disabled VP8 loop filter) with direct `YUV420` VP8 encoding (`filter_strength = 60`, `method = 3`, `thread_level = 1`, zero `ALPH` chunks on opaque videos) — **4× faster** and **35–55% smaller** at identical visual sharpness
-  - **Exact 22 `NICKZZAP` Quality Tiers + Instant Early-Abort in C++:** preserves `18–30 FPS` fluidity on `20s–60s` clips via planar `area` downscale + `hqdn3d=2:2:3:3` 3D spatial-temporal denoise + `bilinear` `512×512` upscale, aborting oversized tier probes on the exact frame they cross `990 KB` so `20s+` videos finish in a few seconds and never falsely trigger the `1024 KB` limit error
+[E2E DECRYPTION & SELF-CHAT FIX — NO MORE "AGUARDANDO MENSAGEM"]
+* Fixed `"Aguardando mensagem. Essa ação pode levar alguns instantes"` bubbles appearing alongside sent stickers:
+  - Fixed a Signal Double-Ratchet fanout bug in Baileys 7 (`getUSyncDevices` & `relayMessage`) where sending in Self-Chat (`[senderIdentity, jid]`) enumerated and encrypted the primary phone device (`:0`) **twice in the same stanza** (and could target own companion LID when `:device` was omitted), advancing the Signal chain key out of sync and producing a ghost undecryptable bubble next to the delivered sticker
+  - Added persistent + in-memory outbound E2E Retry Store (`sent_retry_cache.json` + `getMessage` in `makeWASocket`) preserving full `StickerMessage` + `SOUND_STICKER_BYTES` (`134 -> 1 -> 26 -> 26` audio wrapper) across hibernation so `<receipt type="retry">` requests from any device are re-encrypted and fulfilled in `< 1s`
 
-[MEMORY & STABILITY]
-* Preserved all `v1.8.8` `OutOfMemoryError` (`Conversation` Activity / `WeakHashMap` / `ConversationAdapter`) fixes, duplicate-job media locks, selected-media isolation, and automatic GitHub Release update checker
+[HOME SCREEN HEADER GAP FIX]
+* Eliminated the leftover empty space below the Search Bar when hiding Locked Chats, Archived Chats, or Home Filter Chips on WhatsApp `2.26.46+ / 2.26.47.xx / 2.26.48.xx`:
+  - Updated `Unobfuscator.loadFilterDimenId`, `loadConversationsHeightMethod`, and `loadConversationsUpdateLayoutMethod` to traverse the `ConversationsFragment` -> `ConversationsFragmentKt` superclass hierarchy
+  - Updated `Others.disableHomeFilters()` to collapse `ConversationsSwipeToRevealHeaderView` padding/height to `0px` whenever all child rows (Filter Chips + Locked Chats) are hidden, while dynamically restoring height if Locked Chats is unhidden
+  - Hardened `HideChat.kt` (`Ocultar conversas arquivadas`) with `0×0` `onMeasure`, `AbsListView.LayoutParams(0, 0)`, `View` subclass field support, and wrapper collapse

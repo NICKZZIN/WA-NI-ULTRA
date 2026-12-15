@@ -48,7 +48,7 @@ const patchedTmpdir = () => {
 patchedTmpdir[Symbol.toPrimitive] = () => patchedTmpdir();
 os.tmpdir = patchedTmpdir;
 
-export { proto, encodeWAMessage, encryptedStream };
+export { proto, encodeWAMessage, encryptedStream, lookupSentMessageForRetry };
 
 const FIELD_STICKER = 26;
 const FIELD_STICKER_AUDIO = 26;
@@ -234,6 +234,91 @@ export function tagSoundStickerWebp(webp, ogg, { packName = 'WA-NI-ULTRA', autho
   });
 }
 
+const sentRetryMemory = new Map();
+const groupMetadataMemory = new Map();
+const SENT_RETRY_CACHE_FILE = path.join(RESOLVED_DATA_DIR, 'sent_retry_cache.json');
+let sentRetryDiskLoaded = false;
+
+function serializeOutgoingMessageForDisk(content) {
+  if (!content || typeof content !== 'object') return null;
+  const wrapper = content[SOUND_STICKER_BYTES];
+  const plainObj = typeof proto.Message.toObject === 'function'
+    ? proto.Message.toObject(proto.Message.fromObject(content), { defaults: false })
+    : { ...content };
+  return {
+    messageObj: plainObj,
+    soundWrapperB64: Buffer.isBuffer(wrapper) ? wrapper.toString('base64') : null,
+    ts: Date.now(),
+  };
+}
+
+function deserializeOutgoingMessageFromDisk(entry) {
+  if (!entry?.messageObj) return undefined;
+  const restored = proto.Message.fromObject(entry.messageObj);
+  if (entry.soundWrapperB64) {
+    restored[SOUND_STICKER_BYTES] = Buffer.from(entry.soundWrapperB64, 'base64');
+  }
+  return restored;
+}
+
+async function ensureSentRetryDiskLoaded() {
+  if (sentRetryDiskLoaded) return;
+  sentRetryDiskLoaded = true;
+  try {
+    const raw = await fsp.readFile(SENT_RETRY_CACHE_FILE, 'utf8');
+    if (!raw || !raw.trim()) return;
+    const parsed = JSON.parse(raw, BufferJSON.reviver);
+    if (!parsed || typeof parsed !== 'object') return;
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    for (const [msgId, entry] of Object.entries(parsed)) {
+      if (!msgId || !entry || (entry.ts && entry.ts < cutoff)) continue;
+      if (!sentRetryMemory.has(msgId)) {
+        const msg = deserializeOutgoingMessageFromDisk(entry);
+        if (msg) {
+          sentRetryMemory.set(msgId, { msg, diskEntry: entry });
+        }
+      }
+    }
+  } catch {}
+}
+
+function recordSentMessageForRetry(msgId, content) {
+  if (!msgId || !content) return;
+  const diskEntry = serializeOutgoingMessageForDisk(content);
+  sentRetryMemory.set(msgId, { msg: content, diskEntry });
+  while (sentRetryMemory.size > 240) {
+    const oldest = sentRetryMemory.keys().next().value;
+    sentRetryMemory.delete(oldest);
+  }
+  if (diskEntry) {
+    enqueueFileOp(SENT_RETRY_CACHE_FILE, async () => {
+      await ensureSentRetryDiskLoaded();
+      const snapshot = {};
+      const entries = Array.from(sentRetryMemory.entries()).slice(-80);
+      for (const [id, val] of entries) {
+        if (val?.diskEntry) snapshot[id] = val.diskEntry;
+      }
+      await atomicWriteFileSyncDisk(
+        SENT_RETRY_CACHE_FILE,
+        JSON.stringify(snapshot, BufferJSON.replacer)
+      ).catch(() => {});
+    });
+  }
+}
+
+async function lookupSentMessageForRetry(key) {
+  touchActivity();
+  const id = key?.id;
+  if (!id) return undefined;
+  await ensureSentRetryDiskLoaded();
+  const hit = sentRetryMemory.get(id);
+  if (hit?.msg) {
+    installSoundStickerEncoder();
+    return hit.msg;
+  }
+  return undefined;
+}
+
 /**
  * Sends a plain WhatsApp sticker (`/fig` or `/s` — static image, silent video, or GIF)
  * via Baileys with official EXIF pack/author metadata and proper `isAnimated` flag.
@@ -247,6 +332,32 @@ export async function sendPlainSticker(socket, jid, input) {
     author: input.author,
   });
 
+  if (typeof socket.waUploadToServer === 'function' && typeof socket.relayMessage === 'function') {
+    const options = { upload: socket.waUploadToServer, mediaUploadTimeoutMs: 60_000 };
+    const visual = await prepareWAMessageMedia(
+      { sticker: taggedSticker, isAnimated, width: info.width || 512, height: info.height || 512 },
+      options
+    );
+    if (!visual?.stickerMessage) {
+      throw new Error('Falha ao fazer upload da figurinha WebP no WhatsApp.');
+    }
+    visual.stickerMessage.isAnimated = isAnimated;
+
+    const message = generateWAMessageFromContent(jid, visual, {
+      userJid: socket.user.id,
+      quoted: input.quoted,
+    });
+    const content = message.message;
+    if (!content?.stickerMessage || !message.key.id) {
+      throw new Error('Falha ao construir pacote E2E da figurinha.');
+    }
+    content.stickerMessage.isAnimated = isAnimated;
+    recordSentMessageForRetry(message.key.id, content);
+
+    await socket.relayMessage(jid, content, { messageId: message.key.id });
+    return message.key.id;
+  }
+
   if (typeof socket.sendMessage === 'function') {
     const sent = await socket.sendMessage(
       jid,
@@ -258,31 +369,13 @@ export async function sendPlainSticker(socket, jid, input) {
       },
       input.quoted ? { quoted: input.quoted } : {}
     );
+    if (sent?.key?.id && sent?.message) {
+      recordSentMessageForRetry(sent.key.id, sent.message);
+    }
     return sent?.key?.id || '';
   }
 
-  const options = { upload: socket.waUploadToServer, mediaUploadTimeoutMs: 60_000 };
-  const visual = await prepareWAMessageMedia(
-    { sticker: taggedSticker, isAnimated, width: info.width || 512, height: info.height || 512 },
-    options
-  );
-  if (!visual?.stickerMessage) {
-    throw new Error('Falha ao fazer upload da figurinha WebP no WhatsApp.');
-  }
-  visual.stickerMessage.isAnimated = isAnimated;
-
-  const message = generateWAMessageFromContent(jid, visual, {
-    userJid: socket.user.id,
-    quoted: input.quoted,
-  });
-  const content = message.message;
-  if (!content?.stickerMessage || !message.key.id) {
-    throw new Error('Falha ao construir pacote E2E da figurinha.');
-  }
-  content.stickerMessage.isAnimated = isAnimated;
-
-  await socket.relayMessage(jid, content, { messageId: message.key.id });
-  return message.key.id;
+  throw new Error('Socket inválido para envio da figurinha.');
 }
 
 export async function sendSoundSticker(socket, jid, input) {
@@ -327,6 +420,7 @@ export async function sendSoundSticker(socket, jid, input) {
   }
   content.stickerMessage.isAnimated = isAnimated;
   content[SOUND_STICKER_BYTES] = buildSoundStickerWrapper(content.stickerMessage, audioMessage);
+  recordSentMessageForRetry(message.key.id, content);
 
   installSoundStickerEncoder();
   await socket.relayMessage(jid, content, { messageId: message.key.id });
@@ -697,6 +791,7 @@ async function connectWhatsApp({ freshSession = false } = {}) {
       return p;
     };
 
+    await ensureSentRetryDiskLoaded();
     const version = await resolveBaileysVersion();
     const current = makeWASocket({
       auth: state,
@@ -709,7 +804,12 @@ async function connectWhatsApp({ freshSession = false } = {}) {
       connectTimeoutMs: 20_000,
       defaultQueryTimeoutMs: 30_000,
       keepAliveIntervalMs: 25_000,
-      retryRequestDelayMs: 600,
+      retryRequestDelayMs: 350,
+      maxMsgRetryCount: 6,
+      enableAutoSessionRecreation: true,
+      enableRecentMessageCache: true,
+      getMessage: async (key) => lookupSentMessageForRetry(key),
+      cachedGroupMetadata: async (jid) => groupMetadataMemory.get(jid),
     });
     socket = current;
 
@@ -801,6 +901,30 @@ async function connectWhatsApp({ freshSession = false } = {}) {
     current.ev.on('messages.upsert', ({ messages }) => {
       if (!Array.isArray(messages)) return;
       for (const m of messages) cacheMessage(m);
+    });
+
+    current.ev.on('groups.upsert', (groups) => {
+      if (!Array.isArray(groups)) return;
+      for (const g of groups) {
+        if (g?.id) groupMetadataMemory.set(g.id, g);
+      }
+    });
+
+    current.ev.on('groups.update', (updates) => {
+      if (!Array.isArray(updates)) return;
+      for (const u of updates) {
+        if (!u?.id) continue;
+        const prev = groupMetadataMemory.get(u.id);
+        if (prev) groupMetadataMemory.set(u.id, { ...prev, ...u });
+      }
+    });
+
+    current.ev.on('group-participants.update', ({ id }) => {
+      if (id) groupMetadataMemory.delete(id);
+    });
+
+    current.ev.on('message-receipt.update', () => {
+      touchActivity();
     });
   })();
 

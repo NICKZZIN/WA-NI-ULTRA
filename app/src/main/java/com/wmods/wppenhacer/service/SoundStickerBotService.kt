@@ -163,22 +163,15 @@ class SoundStickerBotService : Service() {
     private fun extractAssetAlwaysFresh(assetPath: String, destFile: File) {
         assets.open(assetPath).use { input ->
             val bytes = input.readBytes()
-            if (!destFile.exists() || destFile.length() != bytes.size.toLong()) {
+            val prefs = getSharedPreferences("soundbot_internal", MODE_PRIVATE)
+            val curHash = bytes.contentHashCode()
+            val lastHash = prefs.getInt("size_hash_$assetPath", 0)
+            if (!destFile.exists() || destFile.length() != bytes.size.toLong() || lastHash != curHash) {
                 val tmp = File(destFile.parentFile, "${destFile.name}.tmp")
                 tmp.writeBytes(bytes)
                 if (destFile.exists()) destFile.delete()
                 tmp.renameTo(destFile)
-            } else {
-                val prefs = getSharedPreferences("soundbot_internal", MODE_PRIVATE)
-                val lastHash = prefs.getInt("size_hash_$assetPath", 0)
-                val curHash = bytes.contentHashCode()
-                if (lastHash != curHash) {
-                    val tmp = File(destFile.parentFile, "${destFile.name}.tmp")
-                    tmp.writeBytes(bytes)
-                    destFile.delete()
-                    tmp.renameTo(destFile)
-                    prefs.edit().putInt("size_hash_$assetPath", curHash).commit()
-                }
+                prefs.edit().putInt("size_hash_$assetPath", curHash).commit()
             }
         }
     }

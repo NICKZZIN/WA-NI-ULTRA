@@ -315,11 +315,124 @@ class Others(loader: ClassLoader, preferences: SharedPreferences) : Feature(load
     }
 
     private fun disableHomeFilters() {
-        Unobfuscator.loadChatFilterViewMethod(classLoader).hook {
-            after {
-                val filterView = args[0] as? View ?: return@after
-                filterView.collapseAndHide()
+        val filterRecyclerId = Utils.getID("conversations_swipe_to_reveal_filter_recycler_view", "id")
+        val filterStubId = Utils.getID("conversations_swipe_to_reveal_filters_stub", "id")
+        val swipeHeaderClass = runCatching { Unobfuscator.getFilterView(classLoader) }.getOrNull()
+        val savedHeaderMetrics = Collections.synchronizedMap(WeakHashMap<ViewGroup, IntArray>())
+
+        fun isFilterElement(v: View): Boolean {
+            val id = v.id
+            return hiddenHomeFilterViews.containsKey(v) ||
+                (filterRecyclerId > 0 && id == filterRecyclerId) ||
+                (filterStubId > 0 && id == filterStubId)
+        }
+
+        fun syncSwipeHeaderGroup(headerGroup: ViewGroup) {
+            if (headerGroup.findViewWithTag<View>("wae_filters") != null) return
+            var hasVisibleNonFilterChild = false
+            for (i in 0 until headerGroup.childCount) {
+                val child = headerGroup.getChildAt(i) ?: continue
+                if (isFilterElement(child)) {
+                    if (child.visibility != View.GONE || child.layoutParams?.height != 0) {
+                        child.collapseAndHide()
+                    }
+                    continue
+                }
+                if (child.visibility == View.VISIBLE) {
+                    hasVisibleNonFilterChild = true
+                }
             }
+
+            if (!hasVisibleNonFilterChild) {
+                if (!savedHeaderMetrics.containsKey(headerGroup)) {
+                    savedHeaderMetrics[headerGroup] = intArrayOf(
+                        headerGroup.paddingLeft,
+                        headerGroup.paddingTop,
+                        headerGroup.paddingRight,
+                        headerGroup.paddingBottom,
+                        headerGroup.minimumHeight
+                    )
+                }
+                headerGroup.setPadding(0, 0, 0, 0)
+                headerGroup.minimumHeight = 0
+                headerGroup.layoutParams?.let { lp ->
+                    if (lp.height != 0) {
+                        lp.height = 0
+                        headerGroup.layoutParams = lp
+                    }
+                }
+            } else {
+                val saved = savedHeaderMetrics[headerGroup]
+                if (saved != null) {
+                    headerGroup.setPadding(saved[0], saved[1], saved[2], saved[3])
+                    headerGroup.minimumHeight = saved[4]
+                }
+                headerGroup.layoutParams?.let { lp ->
+                    if (lp.height == 0) {
+                        lp.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                        headerGroup.layoutParams = lp
+                    }
+                }
+            }
+        }
+
+        fun findEnclosingSwipeHeader(v: View?): ViewGroup? {
+            if (v == null || swipeHeaderClass == null) return null
+            var cur: Any? = v
+            var hops = 0
+            while (cur is View && hops < 4) {
+                if (swipeHeaderClass.isInstance(cur)) return cur as? ViewGroup
+                cur = cur.parent
+                hops++
+            }
+            return null
+        }
+
+        fun collapseFilterTarget(filterView: View) {
+            hiddenHomeFilterViews[filterView] = true
+            filterView.collapseAndHide()
+            if (filterRecyclerId > 0) {
+                filterView.findViewById<View>(filterRecyclerId)?.let { inner ->
+                    hiddenHomeFilterViews[inner] = true
+                    inner.collapseAndHide()
+                }
+            }
+            findEnclosingSwipeHeader(filterView)?.let { header ->
+                syncSwipeHeaderGroup(header)
+            }
+        }
+
+        runCatching {
+            Unobfuscator.loadChatFilterViewMethod(classLoader).hook {
+                after {
+                    val filterView = args.firstOrNull { it is View } as? View
+                        ?: (instanceOrNull as? View)
+                        ?: return@after
+                    collapseFilterTarget(filterView)
+                }
+            }
+        }.onFailure { logDebug(it) }
+
+        val visibilityMask = 0x0000000C
+        ViewHookDispatcher.onAttachedToWindow(this) { view ->
+            if (isFilterElement(view)) {
+                collapseFilterTarget(view)
+            } else if (swipeHeaderClass != null && swipeHeaderClass.isInstance(view)) {
+                (view as? ViewGroup)?.let { syncSwipeHeaderGroup(it) }
+            }
+        }
+
+        ViewHookDispatcher.onSetFlags(this) { view, flags, mask ->
+            if ((mask and visibilityMask) == 0) return@onSetFlags flags
+            if (isFilterElement(view)) {
+                view.post { findEnclosingSwipeHeader(view)?.let { syncSwipeHeaderGroup(it) } }
+                return@onSetFlags (flags and visibilityMask.inv()) or View.GONE
+            }
+            val enclosingHeader = findEnclosingSwipeHeader(view.parent as? View)
+            if (enclosingHeader != null) {
+                enclosingHeader.post { syncSwipeHeaderGroup(enclosingHeader) }
+            }
+            flags
         }
 
         val filterDimenId = try {
