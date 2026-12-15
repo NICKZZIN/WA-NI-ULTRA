@@ -1,13 +1,14 @@
-[WA-NI-ULTRA 1.8.7]
+[WA-NI-ULTRA 1.8.8]
 
-[FIXED]
-* Fixed >5 MB Static/Blurred Animated Stickers in Native `libwebp`:
-  - Fixed `ctx->config.alpha_compression = 1` in `WebpNativeBridge.cpp` (previously `alpha_compression = 0` caused `WebPAnimEncoder`'s delta-blended `ANMF` masks to write 262 KB of raw uncompressed `ALPH` per frame -> >5 MB WebP; now VP8L-compressed to ~200 bytes so stickers stay strictly `<= 1 MB` and animate smoothly!)
-  - Added hard `maxFinalBytes` (`1 MB` / `500 KB`) enforcement and ultra-compact safety floor tiers in `WebpStickerEncoder.kt`
-* Blocked Duplicate Concurrent Sticker Operations on the Same Media:
-  - Added unified `activeMediaLocks` + `activeCommandRows` in `StickerBotFeature.kt` shared across both Reaction-Tray buttons (`Figurinha` / `Fig. c/ Som`) and Chat Commands (`/fig`, `/s`, `/figsom`, `/ss`) so tapping or sending commands multiple times while an item is already being processed is blocked immediately
-* Fixed Unselected Media Capture (Strict Selected/Marked Media & Real 4+ Album Isolation):
-  - Removed the 15-second neighbor window scan and unselected chat scan in `StickerBotFeature.kt` (now strictly uses WhatsApp's official `message_association` and `message_group_id > 0` for genuine 4+ Album bubbles, and converts ONLY the 1 marked item when marking a single media or an item inside an opened album)
-  - Hardened `ContextMenuActionProvider.kt` to stop at the long-pressed `ConversationRow` without scanning chat `Map`/delegate caches
-* Fixed Automatic & In-App Update Checker (`UpdateChecker.kt` & `HomeFragment.kt`):
-  - Fixed GitHub branch endpoint (`commits/master` instead of non-existent `commits/main` HTTP 422), removed early stop when `releases/latest` had same SemVer as installed APK, fixed Android 11–16 `PackageManager` visibility failure inside WhatsApp, added CGNAT rate-limit-free raw/redirect fallback, direct flavor `.apk` download link, and auto-publish Release on `master` version push
+[CRITICAL MEMORY LEAK & CRASH FIXES]
+* Fixed `OutOfMemoryError` (`256 MB` Java Heap exhaustion while scrolling/opening WhatsApp chats):
+  - Fixed `WeakHashMap` key-in-value strong reference cycles in `AntiRevoke.kt` (`ensureStickyRevokedWatcher`) and `ShowEditMessage.kt` (`ensureStickyEditEmoji`), where storing `TextWatcher` closures capturing `dateTextView`/`textView` inside `ReflectionUtils.additionalFields` pinned every opened `Conversation` Activity and its media `Bitmap`s in RAM forever
+  - Added automatic `ReflectionUtils.clearAllAdditionalInstanceFields(activity)` and `WppCore.mCurrentActivity = null` in `WaCallback.onActivityDestroyed` (also freeing `AboutContactPicker` & `DeletedBackupViewer` Activity controllers immediately on close)
+  - Changed `WppCore.mConversationDelegate` to a `WeakReference` cleared on `Conversation.onDestroy`
+  - Changed `ConversationItemListener` to hook `ConversationAdapter.getView` once per adapter class (preventing stacked `HookBridge`/`LibXposedHookApi` trampolines across chat opens)
+
+[STICKER BOT & UPDATER FIXES]
+* Fixed >5 MB static/blurred animated stickers (`alpha_compression = 1` in `WebpNativeBridge.cpp` + strict `1 MB` cap)
+* Blocked duplicate concurrent sticker jobs on the same media across both Reaction-Tray buttons and Chat Commands
+* Restricted sticker capture strictly to the selected/marked media (or genuine 4+ WhatsApp Album bubbles)
+* Fixed Automatic & In-App Update Checker (`commits/master`, Android 11–16 Xposed package visibility, CGNAT raw fallback, direct `.apk` link, and auto-release workflow on version push)

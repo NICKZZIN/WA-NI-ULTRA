@@ -631,6 +631,14 @@ object ReflectionUtils {
 
     fun setAdditionalInstanceField(instance: Any, key: String, value: Any?) {
         synchronized(additionalFields) {
+            if (value == null) {
+                val fields = additionalFields[instance] ?: return
+                fields.remove(key)
+                if (fields.isEmpty()) {
+                    additionalFields.remove(instance)
+                }
+                return
+            }
             val fields = additionalFields.getOrPut(instance) { HashMap() }
             fields[key] = value
         }
@@ -643,6 +651,12 @@ object ReflectionUtils {
             if (fields.isEmpty()) {
                 additionalFields.remove(instance)
             }
+        }
+    }
+
+    fun clearAllAdditionalInstanceFields(instance: Any) {
+        synchronized(additionalFields) {
+            additionalFields.remove(instance)?.clear()
         }
     }
 

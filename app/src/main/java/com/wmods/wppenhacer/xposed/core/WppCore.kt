@@ -33,6 +33,7 @@ import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.luckypray.dexkit.query.enums.StringMatchType
 import java.io.File
+import java.lang.ref.WeakReference
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
@@ -72,7 +73,7 @@ object WppCore {
     private var conversationJidField: Field? = null
     private var meManagerPhoneJidField: Field? = null
     private var meManagerInstance: Any? = null
-    private var mConversationDelegate: Any? = null
+    private var mConversationDelegateRef: WeakReference<Any>? = null
     private var statusToMessageMethod: Method? = null
     private var statusToMessageMapper: Any? = null
     private var currentConversationJid: FMessageWpp.UserJid? = null
@@ -96,7 +97,7 @@ object WppCore {
             conversationJidField = Unobfuscator.loadUserJidConversationDelegate(loader)
             conversationJidField!!.declaringClass.resolve().constructor { }.hookAll {
                 after {
-                    mConversationDelegate = instance
+                    instance?.let { mConversationDelegateRef = WeakReference(it) }
                 }
             }
 
@@ -179,6 +180,7 @@ object WppCore {
             before {
                 if (conversationClass.isInstance(instance)) {
                     currentConversationJid = null
+                    mConversationDelegateRef = null
                 }
             }
         }
@@ -530,7 +532,7 @@ object WppCore {
         if (currentConversationJid != null) return currentConversationJid
         return try {
             val conversation = getCurrentConversation() ?: return null
-            var conversationDelegate = mConversationDelegate
+            var conversationDelegate = mConversationDelegateRef?.get()
             if (conversation.javaClass.simpleName == "HomeActivity") {
                 val convFragmentMethod =
                     Unobfuscator.loadHomeConversationFragmentMethod(conversation.classLoader)

@@ -12,14 +12,15 @@ import android.widget.ListAdapter
 import android.widget.ListView
 import com.highcapable.kavaref.KavaRef.Companion.resolve
 import com.highcapable.yukihookapi.extension.kavaref.hook
-import com.highcapable.yukihookapi.hook.core.YukiHookCreator
-import com.highcapable.yukihookapi.hook.param.HookParam
 import com.wmods.wppenhacer.xposed.core.Feature
 import com.wmods.wppenhacer.xposed.core.WppCore
 import com.wmods.wppenhacer.xposed.core.components.FMessageWpp
 import com.wmods.wppenhacer.xposed.utils.ReflectionUtils
 import java.lang.ref.WeakReference
+import java.lang.reflect.Method
+import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 
 class ConversationItemListener(
@@ -42,9 +43,10 @@ class ConversationItemListener(
         var adapter: ListAdapter? = null
 
         @JvmField
-        val listItems = WeakHashMap<View, BoundConversationItem>()
+        val listItems: MutableMap<View, BoundConversationItem> =
+            Collections.synchronizedMap(WeakHashMap())
 
-        private var hooked: YukiHookCreator.MemberHooker<HookParam>.Handle? = null
+        private val hookedGetViewMethods = ConcurrentHashMap.newKeySet<Method>()
         private var adapterActivity: WeakReference<Activity>? = null
 
         @JvmStatic
@@ -102,12 +104,17 @@ class ConversationItemListener(
     @Throws(Throwable::class)
     override fun doHook() {
         WppCore.addListenerActivity { activity, type ->
-            if (adapterActivity?.get() === activity && type == WppCore.ActivityChangeState.ChangeType.DESTROYED) {
-                hooked?.remove()
-                hooked = null
-                adapter = null
-                adapterActivity = null
-                listItems.clear()
+            if (type == WppCore.ActivityChangeState.ChangeType.DESTROYED) {
+                if (adapterActivity?.get() === activity) {
+                    adapter = null
+                    adapterActivity = null
+                    listItems.clear()
+                } else if (activity.javaClass.name.endsWith(".Conversation")) {
+                    // Always expunge stale entries when an older stacked Conversation Activity finishes
+                    synchronized(listItems) {
+                        listItems.keys.removeIf { v -> v.context === activity }
+                    }
+                }
             }
         }
 
@@ -144,8 +151,6 @@ class ConversationItemListener(
                     listener.onAttachAdapter(adapter)
                 }
 
-                hooked?.remove()
-
                 val method = ReflectionUtils.findMethodBestMatch(
                     adapter!!.javaClass, "getView",
                     Int::class.javaPrimitiveType,
@@ -153,28 +158,32 @@ class ConversationItemListener(
                     ViewGroup::class.java
                 )
 
-                hooked = method.hook {
-                    after {
-                        if (conversationListeners.isEmpty()) return@after
-                        val activeAdapter = adapter ?: return@after
-                        if (instanceOrNull !== activeAdapter) return@after
+                // Hook `getView` at most ONCE per adapter class so opening dozens of chats never stacks
+                // duplicate libxposed/Vector hook trampolines or retains dead adapter closures!
+                if (hookedGetViewMethods.add(method)) {
+                    method.hook {
+                        after {
+                            if (conversationListeners.isEmpty()) return@after
+                            val activeAdapter = adapter ?: return@after
+                            if (instanceOrNull !== activeAdapter) return@after
 
-                        val position = args[0] as Int
-                        val convertView = args[1] as? View
-                        val viewGroup = result as? ViewGroup ?: return@after
+                            val position = args[0] as Int
+                            val convertView = args[1] as? View
+                            val viewGroup = result as? ViewGroup ?: return@after
 
-                        val fMessageObj = activeAdapter.getItem(position) ?: return@after
+                            val fMessageObj = activeAdapter.getItem(position) ?: return@after
 
-                        if (!FMessageWpp.TYPE.isInstance(fMessageObj)) return@after
-                        val fMessage = FMessageWpp(fMessageObj)
+                            if (!FMessageWpp.TYPE.isInstance(fMessageObj)) return@after
+                            val fMessage = FMessageWpp(fMessageObj)
 
-                        bindViewToMessage(viewGroup, fMessage)
+                            bindViewToMessage(viewGroup, fMessage)
 
-                        for (listener in conversationListeners) {
-                            try {
-                                listener.onItemBind(fMessage, viewGroup, position, convertView)
-                            } catch (e: Throwable) {
-                                logDebug(e)
+                            for (listener in conversationListeners) {
+                                try {
+                                    listener.onItemBind(fMessage, viewGroup, position, convertView)
+                                } catch (e: Throwable) {
+                                    logDebug(e)
+                                }
                             }
                         }
                     }

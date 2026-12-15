@@ -27,6 +27,7 @@ import com.wmods.wppenhacer.xposed.features.listeners.ConversationItemListener
 import com.wmods.wppenhacer.xposed.utils.ReflectionUtils
 import com.wmods.wppenhacer.xposed.utils.Utils
 import com.wmods.wppenhacer.xposed.utils.YukiLog
+import java.lang.ref.WeakReference
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.text.DateFormat
@@ -401,14 +402,19 @@ class AntiRevoke(loader: ClassLoader, preferences: SharedPreferences) :
         if (ReflectionUtils.getAdditionalInstanceField(dateTextView, FIELD_REVOKED_DATE_WATCHER) != null) {
             return
         }
+        // CRITICAL: Never capture `dateTextView` strongly inside `watcher`, and store `true` (NOT `watcher`)
+        // in `additionalFields[dateTextView]`; otherwise WeakHashMap value -> watcher -> dateTextView pins
+        // every opened Conversation Activity + all chat Bitmaps in WhatsApp's 256 MB Java heap forever!
+        val viewRef = WeakReference(dateTextView)
         val watcher = object : TextWatcher {
             private var selfUpdating = false
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
                 if (selfUpdating || s == null) return
+                val tv = viewRef.get() ?: return
                 val activeMode = ReflectionUtils.getAdditionalInstanceField(
-                    dateTextView,
+                    tv,
                     FIELD_ACTIVE_REVOKED_MODE
                 ) as? Int ?: return
                 selfUpdating = true
@@ -418,16 +424,16 @@ class AntiRevoke(loader: ClassLoader, preferences: SharedPreferences) :
                         val cur = s.toString()
                         if (cur.isNotBlank() && !cur.startsWith(prefix)) {
                             val newDecorated = "$prefix | $cur"
-                            ReflectionUtils.setAdditionalInstanceField(dateTextView, FIELD_ORIGINAL_DATE_TEXT, cur)
-                            ReflectionUtils.setAdditionalInstanceField(dateTextView, FIELD_DECORATED_DATE_TEXT, newDecorated)
+                            ReflectionUtils.setAdditionalInstanceField(tv, FIELD_ORIGINAL_DATE_TEXT, cur)
+                            ReflectionUtils.setAdditionalInstanceField(tv, FIELD_DECORATED_DATE_TEXT, newDecorated)
                             s.replace(0, s.length, newDecorated)
                         }
                     } else if (activeMode == 2) {
-                        val drawables = dateTextView.compoundDrawables
+                        val drawables = tv.compoundDrawables
                         if (drawables[2] == null) {
                             val drawable = Utils.application.getDrawable(R.drawable.deleted)
-                            dateTextView.setCompoundDrawablesWithIntrinsicBounds(null, null, drawable, null)
-                            dateTextView.compoundDrawablePadding = 5
+                            tv.setCompoundDrawablesWithIntrinsicBounds(null, null, drawable, null)
+                            tv.compoundDrawablePadding = 5
                         }
                     }
                 } finally {
@@ -436,7 +442,7 @@ class AntiRevoke(loader: ClassLoader, preferences: SharedPreferences) :
             }
         }
         dateTextView.addTextChangedListener(watcher)
-        ReflectionUtils.setAdditionalInstanceField(dateTextView, FIELD_REVOKED_DATE_WATCHER, watcher)
+        ReflectionUtils.setAdditionalInstanceField(dateTextView, FIELD_REVOKED_DATE_WATCHER, true)
     }
 
     private fun restoreDateText(dateTextView: TextView) {
@@ -500,9 +506,11 @@ class AntiRevoke(loader: ClassLoader, preferences: SharedPreferences) :
 
         if (date != null) {
             dateTextView.paint.isUnderlineText = true
+            val boundViewRef = if (boundView != null) WeakReference(boundView) else null
             dateTextView.setOnClickListener {
-                if (boundView != null && !ConversationItemListener.isViewBoundToMessage(
-                        boundView,
+                val bv = boundViewRef?.get()
+                if (bv != null && !ConversationItemListener.isViewBoundToMessage(
+                        bv,
                         boundMessageId
                     )
                 ) return@setOnClickListener

@@ -143,18 +143,22 @@ class ShowEditMessage(loader: ClassLoader, preferences: SharedPreferences) :
         val existingWatcher = ReflectionUtils.getAdditionalInstanceField(textView, FIELD_EDIT_LABEL_WATCHER)
         if (existingWatcher != null) return
 
+        // CRITICAL: Hold WeakReference(textView) and store `true` (NOT `watcher`) in `additionalFields`
+        // so WeakHashMap never forms a strong value -> watcher -> textView -> Conversation Activity leak!
+        val viewRef = java.lang.ref.WeakReference(textView)
         val watcher = object : TextWatcher {
             private var selfUpdating = false
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
                 if (selfUpdating || s == null) return
+                val tv = viewRef.get() ?: return
                 val str = s.toString()
                 if (str.isNotBlank() && !str.contains(emoji)) {
                     selfUpdating = true
                     try {
                         s.append(emoji)
-                        textView.paint.isUnderlineText = true
+                        tv.paint.isUnderlineText = true
                     } finally {
                         selfUpdating = false
                     }
@@ -162,7 +166,7 @@ class ShowEditMessage(loader: ClassLoader, preferences: SharedPreferences) :
             }
         }
         textView.addTextChangedListener(watcher)
-        ReflectionUtils.setAdditionalInstanceField(textView, FIELD_EDIT_LABEL_WATCHER, watcher)
+        ReflectionUtils.setAdditionalInstanceField(textView, FIELD_EDIT_LABEL_WATCHER, true)
     }
 
     private fun hookSqliteMessageEdits() {

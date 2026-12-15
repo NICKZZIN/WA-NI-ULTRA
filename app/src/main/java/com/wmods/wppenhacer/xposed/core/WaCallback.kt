@@ -7,6 +7,7 @@ import com.wmods.wppenhacer.xposed.core.ActivityStateRegistry.cleanup
 import com.wmods.wppenhacer.xposed.core.ActivityStateRegistry.updateState
 import com.wmods.wppenhacer.xposed.core.WppCore.ActivityChangeState
 import com.wmods.wppenhacer.xposed.core.WppCore.listenerActivity
+import com.wmods.wppenhacer.xposed.utils.ReflectionUtils
 import java.util.function.Consumer
 
 class WaCallback : ActivityLifecycleCallbacks {
@@ -39,6 +40,10 @@ class WaCallback : ActivityLifecycleCallbacks {
     }
 
     override fun onActivityDestroyed(activity: Activity) {
+        if (WppCore.mCurrentActivity === activity) {
+            WppCore.mCurrentActivity = null
+        }
+        ReflectionUtils.clearAllAdditionalInstanceFields(activity)
         updateState(activity, ActivityChangeState.ChangeType.DESTROYED)
         triggerActivityState(activity, ActivityChangeState.ChangeType.DESTROYED)
         cleanup()
