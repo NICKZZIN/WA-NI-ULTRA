@@ -3,11 +3,11 @@
 Módulo Xposed completo para **WhatsApp** e **WhatsApp Business** (via LSPosed / Vector / YukiHookAPI 1.5), **100% gratuito**, **100% traduzido em Português** e com **Bot de Figurinhas e Áudio integrado** — sem chaves de API externas, sem pareamento e sem planos pagos.
 
 - **Telegram:** [@NickC137](https://t.me/NickC137)
-- **Versão atual:** `1.9.1`
+- **Versão atual:** `1.9.2`
 
 ---
 
-## Principais Novidades (v1.9.1)
+## Principais Novidades (v1.9.2)
 
 ### 1. Bot Sob Demanda (0% Bateria em Repouso) + Sessão Blindada + Atalhos `/s` e `/ss`
 - **Motor Sob Demanda com Hibernação Automática:** o Xposed vigia o chat com `0%` de gasto de bateria e **só acorda o motor Baileys no exato momento em que um comando é enviado**, voltando a hibernar automaticamente 90s após o envio (`0 MB` de RAM e `0%` de bateria parada!).
@@ -46,7 +46,7 @@ Módulo Xposed completo para **WhatsApp** e **WhatsApp Business** (via LSPosed /
 - **Busca Dinâmica na Lupa:** indexa automaticamente qualquer função presente nos XMLs (sem precisar cadastrar IDs manualmente) e ignora acentos.
 - **Listas Expansíveis em TODAS as abas (Dropdown na mesma página):** as abas **Geral** (*Geral, Tela Inicial, Conversa, Figurinhas, Status*), **Privacidade**, **Mídia** e **Personalização** agrupam suas opções em categorias recolhíveis que abrem na mesma tela ao tocar (pode ser desativado em *Personalização → Listas expansíveis nas abas*).
 - **Visual limpo:** removido o ícone redundante do app na barra interna, removidos os dados desnecessários de hardware na Home e removidas opções que exigiam chaves de API pagas/externas.
-- **Verificador de Atualizações corrigido:** verifica Releases do GitHub por SemVer e, caso ainda não exista Release mais nova publicada, compara automaticamente pelo último commit da branch `main`.
+- **Verificador de Atualizações preciso:** notifica exclusivamente quando uma Release oficial publicada no GitHub Releases já possui o `.apk` pronto para download (sem alertas falsos durante builds em andamento ou falhas de CI).
 
 ---
 

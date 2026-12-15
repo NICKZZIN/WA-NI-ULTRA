@@ -1,4 +1,8 @@
-[WA-NI-ULTRA 1.9.1]
+[WA-NI-ULTRA 1.9.2]
+
+[UPDATE CHECKER & BUILD FIX]
+* Fixed update notifications (`UpdateChecker.kt`) so the app strictly notifies when an official GitHub Release is published **and** its downloadable `.apk` asset has finished uploading (`state = uploaded` / `expanded_assets`), never on raw `master` commits, in-progress builds, or failed CI runs
+* Fixed `HideChat.kt` `unwrapActivity` reference and removed Gradle 9.6.1 `project.properties` deprecation warnings in `app/build.gradle.kts`
 
 [HOME SCREEN HIDDEN HEADER COLLAPSE FIX]
 * Eliminated the empty `~56 dp` row gap left behind on the Home Screen when hiding **Conversas arquivadas** (`typearchive`) or **Conversas trancadas** (or both):

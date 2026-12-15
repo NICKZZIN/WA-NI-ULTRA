@@ -11,6 +11,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
+import java.net.URLDecoder
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
@@ -34,16 +35,10 @@ class UpdateChecker(private val mActivity: Activity) : Runnable {
 
         private const val LATEST_RELEASE_API =
             "https://api.github.com/repos/$REPO_SLUG/releases/latest"
-        private const val LATEST_COMMIT_MASTER_API =
-            "https://api.github.com/repos/$REPO_SLUG/commits/$DEFAULT_BRANCH"
-        private const val LATEST_COMMIT_MAIN_API =
-            "https://api.github.com/repos/$REPO_SLUG/commits/main"
 
-        // Rate-limit-free raw & redirect endpoints (works even when carrier CGNAT hits api.github.com 60 req/hr limit!)
+        // Rate-limit-free redirect & asset fragment endpoints (fallback when carrier CGNAT hits api.github.com 60 req/hr limit)
         private const val LATEST_RELEASE_HTML =
             "https://github.com/$REPO_SLUG/releases/latest"
-        private const val RAW_BUILD_GRADLE_MASTER =
-            "https://raw.githubusercontent.com/$REPO_SLUG/$DEFAULT_BRANCH/app/build.gradle.kts"
         private const val RAW_CHANGELOG_MASTER =
             "https://raw.githubusercontent.com/$REPO_SLUG/$DEFAULT_BRANCH/changelog.txt"
 
@@ -54,8 +49,8 @@ class UpdateChecker(private val mActivity: Activity) : Runnable {
         private val SEMVER_REGEX = Regex("(\\d+)\\.(\\d+)\\.(\\d+)")
         private val PAREN_HASH_REGEX = Regex("\\(([0-9A-Fa-f]{7,40})\\)")
         private val TAG_HASH_REGEX = Regex("-([0-9A-Fa-f]{7,40})$")
-        private val VERSION_CODE_REGEX = Regex("versionCode\\s*=\\s*(\\d+)")
-        private val VERSION_NAME_REGEX = Regex("versionName\\s*=\\s*\"([^\"]+)\"")
+        private val EXPANDED_ASSETS_APK_REGEX =
+            Regex("href=\"([^\"]*/releases/download/[^\"]+\\.apk)\"", RegexOption.IGNORE_CASE)
 
         private val httpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
@@ -113,78 +108,88 @@ class UpdateChecker(private val mActivity: Activity) : Runnable {
         fun checkLatest(
             currentVersionName: String = BuildConfig.VERSION_NAME,
             installedTimestampMs: Long = 0L,
-            currentVersionCode: Int = BuildConfig.VERSION_CODE
+            @Suppress("UNUSED_PARAMETER") currentVersionCode: Int = BuildConfig.VERSION_CODE
         ): UpdateResult? {
             val localVer = parseSemver(currentVersionName)
             val localHash = extractInstalledHash(currentVersionName)
 
-            val releaseCandidate = fetchLatestReleaseCandidate(localVer, localHash, installedTimestampMs)
-            // If a published GitHub Release (with direct downloadable .apk!) is ALREADY newer, return it first!
-            if (releaseCandidate != null && releaseCandidate.isNewVersion) {
-                return releaseCandidate
-            }
-
-            // Otherwise ALSO check the `master` branch (commits/master + raw build.gradle.kts) so new versions
-            // pushed to GitHub are detected even before a GitHub Release finishes publishing or when API is rate-limited!
-            val branchCandidate = fetchBranchCandidate(
+            // Strictly check published GitHub Releases that ALREADY have a downloadable .apk asset uploaded.
+            // Never read raw master/build.gradle.kts or commits/master so in-progress or failed CI runs never trigger false alerts.
+            return fetchLatestReleaseCandidate(
+                currentVersionName = currentVersionName,
                 localVer = localVer,
                 localHash = localHash,
-                localVersionCode = currentVersionCode,
-                installedTimestampMs = installedTimestampMs,
-                matchingRelease = releaseCandidate
+                installedTimestampMs = installedTimestampMs
             )
-            if (branchCandidate != null && branchCandidate.isNewVersion) {
-                return branchCandidate
-            }
-
-            return releaseCandidate ?: branchCandidate
         }
 
+        private fun upToDateResult(currentVersionName: String, localHash: String): UpdateResult =
+            UpdateResult(
+                versionLabel = currentVersionName,
+                hash = localHash.ifEmpty { currentVersionName },
+                changelog = "",
+                publishedAt = "",
+                downloadUrl = GITHUB_RELEASES_URL,
+                releasePageUrl = GITHUB_RELEASES_URL,
+                isNewVersion = false
+            )
+
         private fun fetchLatestReleaseCandidate(
+            currentVersionName: String,
             localVer: IntArray?,
             localHash: String,
             installedTimestampMs: Long
         ): UpdateResult? {
-            // 1A. Official GitHub Releases REST API (includes direct APK asset download URL + body changelog)
+            // 1A. Official GitHub Releases REST API (verifies non-draft release + uploaded .apk asset)
             runCatching {
                 httpClient.newCall(buildGithubRequest(LATEST_RELEASE_API, isApi = true)).execute().use { response ->
+                    if (response.code == 404) {
+                        // Repo reachable, zero published releases exist -> up to date
+                        return upToDateResult(currentVersionName, localHash)
+                    }
                     if (response.isSuccessful) {
                         val release = JSONObject(response.body.string())
                         val tagName = release.optString("tag_name", "").trim()
-                        if (tagName.isNotEmpty()) {
-                            val remoteVer = parseSemver(tagName)
-                            val remoteHash = TAG_HASH_REGEX.find(tagName)?.groupValues?.getOrNull(1)
-                                ?.take(8)?.uppercase(Locale.ROOT).orEmpty()
-                            val publishedIso = release.optString("published_at", "")
-                            val publishedMs = parseIsoEpochMs(publishedIso)
-                            val htmlUrl = release.optString("html_url", GITHUB_RELEASES_URL)
-                                .ifBlank { GITHUB_RELEASES_URL }
-                            val directApkUrl = pickBestApkAssetUrl(release, htmlUrl)
+                        val isDraft = release.optBoolean("draft", false)
+                        val isPrerelease = release.optBoolean("prerelease", false)
+                        val directApkUrl = pickBestApkAssetOrNull(release)
 
-                            val isNew = isRemoteNewer(
-                                localVer = localVer,
-                                remoteVer = remoteVer,
-                                localHash = localHash,
-                                remoteHash = remoteHash,
-                                installedTimestampMs = installedTimestampMs,
-                                remoteTimestampMs = publishedMs
-                            )
-                            val label = if (remoteVer != null) {
-                                val vStr = remoteVer.joinToString(".")
-                                if (remoteHash.isNotEmpty()) "v$vStr ($remoteHash)" else "v$vStr"
-                            } else {
-                                tagName
-                            }
-                            return UpdateResult(
-                                versionLabel = label,
-                                hash = remoteHash.ifEmpty { tagName },
-                                changelog = release.optString("body", "").trim().ifEmpty { "Release $tagName" },
-                                publishedAt = publishedIso,
-                                downloadUrl = directApkUrl,
-                                releasePageUrl = htmlUrl,
-                                isNewVersion = isNew
-                            )
+                        // Do NOT notify until the release is published AND its .apk finished uploading!
+                        if (tagName.isEmpty() || isDraft || isPrerelease || directApkUrl == null) {
+                            return upToDateResult(currentVersionName, localHash)
                         }
+
+                        val remoteVer = parseSemver(tagName)
+                        val remoteHash = TAG_HASH_REGEX.find(tagName)?.groupValues?.getOrNull(1)
+                            ?.take(8)?.uppercase(Locale.ROOT).orEmpty()
+                        val publishedIso = release.optString("published_at", "")
+                        val publishedMs = parseIsoEpochMs(publishedIso)
+                        val htmlUrl = release.optString("html_url", GITHUB_RELEASES_URL)
+                            .ifBlank { GITHUB_RELEASES_URL }
+
+                        val isNew = isRemoteNewer(
+                            localVer = localVer,
+                            remoteVer = remoteVer,
+                            localHash = localHash,
+                            remoteHash = remoteHash,
+                            installedTimestampMs = installedTimestampMs,
+                            remoteTimestampMs = publishedMs
+                        )
+                        val label = if (remoteVer != null) {
+                            val vStr = remoteVer.joinToString(".")
+                            if (remoteHash.isNotEmpty()) "v$vStr ($remoteHash)" else "v$vStr"
+                        } else {
+                            tagName
+                        }
+                        return UpdateResult(
+                            versionLabel = label,
+                            hash = remoteHash.ifEmpty { tagName },
+                            changelog = release.optString("body", "").trim().ifEmpty { "Release $tagName" },
+                            publishedAt = publishedIso,
+                            downloadUrl = directApkUrl,
+                            releasePageUrl = htmlUrl,
+                            isNewVersion = isNew
+                        )
                     }
                 }
             }
@@ -192,9 +197,27 @@ class UpdateChecker(private val mActivity: Activity) : Runnable {
             // 1B. Rate-limit-free HTML redirect fallback (`github.com/.../releases/latest` -> `302 .../releases/tag/<tag>`)
             return runCatching {
                 noRedirectClient.newCall(buildGithubRequest(LATEST_RELEASE_HTML, isApi = false)).execute().use { resp ->
+                    if (resp.code == 200) {
+                        // GitHub rendered empty /releases page (no published release exists)
+                        return@use upToDateResult(currentVersionName, localHash)
+                    }
                     val location = resp.header("Location").orEmpty()
-                    val tagName = location.substringAfter("/releases/tag/", "").trim().trimEnd('/')
-                    if (tagName.isEmpty()) return@use null
+                    val rawTagSegment = location.substringAfter("/releases/tag/", "")
+                        .substringBefore("?")
+                        .trim()
+                        .trimEnd('/')
+                    if (rawTagSegment.isEmpty()) return@use null
+
+                    val tagName = runCatching { URLDecoder.decode(rawTagSegment, "UTF-8") }
+                        .getOrDefault(rawTagSegment)
+
+                    // Confirm the published release already has at least one uploaded .apk asset!
+                    val (assetsReachable, directApkUrl) = fetchApkFromExpandedAssets(rawTagSegment)
+                    if (!assetsReachable) return@use null
+                    if (directApkUrl == null) {
+                        return@use upToDateResult(currentVersionName, localHash)
+                    }
+
                     val remoteVer = parseSemver(tagName)
                     val remoteHash = TAG_HASH_REGEX.find(tagName)?.groupValues?.getOrNull(1)
                         ?.take(8)?.uppercase(Locale.ROOT).orEmpty()
@@ -206,113 +229,27 @@ class UpdateChecker(private val mActivity: Activity) : Runnable {
                         installedTimestampMs = installedTimestampMs,
                         remoteTimestampMs = 0L
                     )
-                    val releaseUrl = "https://github.com/$REPO_SLUG/releases/tag/$tagName"
-                    val changelogText = fetchRawChangelogOrEmpty().ifEmpty { "Nova versão $tagName disponível no GitHub." }
+                    val releaseUrl = "https://github.com/$REPO_SLUG/releases/tag/$rawTagSegment"
                     val label = if (remoteVer != null) {
                         val vStr = remoteVer.joinToString(".")
                         if (remoteHash.isNotEmpty()) "v$vStr ($remoteHash)" else "v$vStr"
                     } else {
                         tagName
                     }
+                    val changelogText = fetchMatchingRawChangelogOrEmpty(remoteVer)
+                        .ifEmpty { "Nova versão $label pronta para download no GitHub Releases." }
+
                     UpdateResult(
                         versionLabel = label,
                         hash = remoteHash.ifEmpty { tagName },
                         changelog = changelogText,
                         publishedAt = "",
-                        downloadUrl = releaseUrl,
+                        downloadUrl = directApkUrl,
                         releasePageUrl = releaseUrl,
                         isNewVersion = isNew
                     )
                 }
             }.getOrNull()
-        }
-
-        private fun fetchBranchCandidate(
-            localVer: IntArray?,
-            localHash: String,
-            localVersionCode: Int,
-            installedTimestampMs: Long,
-            matchingRelease: UpdateResult?
-        ): UpdateResult? {
-            // 2A. Read remote versionCode & versionName directly from raw `master/app/build.gradle.kts` (zero API rate limit!)
-            var rawRemoteCode = -1
-            var rawRemoteSemver: IntArray? = null
-            runCatching {
-                httpClient.newCall(buildGithubRequest(RAW_BUILD_GRADLE_MASTER, isApi = false)).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val gradleText = resp.body.string()
-                        rawRemoteCode = VERSION_CODE_REGEX.find(gradleText)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: -1
-                        val vNameRaw = VERSION_NAME_REGEX.find(gradleText)?.groupValues?.getOrNull(1).orEmpty()
-                        rawRemoteSemver = parseSemver(vNameRaw)
-                    }
-                }
-            }
-
-            // 2B. Fetch latest commit on `master` (with fallback to `main`)
-            var sha8 = ""
-            var commitMessage = ""
-            var commitIso = ""
-            var commitEpochMs = 0L
-            for (commitUrl in arrayOf(LATEST_COMMIT_MASTER_API, LATEST_COMMIT_MAIN_API)) {
-                val ok = runCatching {
-                    httpClient.newCall(buildGithubRequest(commitUrl, isApi = true)).execute().use { resp ->
-                        if (!resp.isSuccessful) return@use false
-                        val root = JSONObject(resp.body.string())
-                        val fullSha = root.optString("sha", "").trim()
-                        if (fullSha.length < 7) return@use false
-                        sha8 = fullSha.take(8).uppercase(Locale.ROOT)
-                        val commitObj = root.optJSONObject("commit")
-                        commitMessage = commitObj?.optString("message", "")?.trim().orEmpty()
-                        commitIso = commitObj?.optJSONObject("committer")?.optString("date", "").orEmpty()
-                        commitEpochMs = parseIsoEpochMs(commitIso)
-                        true
-                    }
-                }.getOrDefault(false)
-                if (ok) break
-            }
-
-            val effectiveRemoteVer = rawRemoteSemver ?: parseSemver(commitMessage)
-            if (effectiveRemoteVer == null && rawRemoteCode <= 0 && sha8.isEmpty()) {
-                return null
-            }
-
-            val hashMatchesInstalled = sha8.isNotEmpty() && localHash.isNotEmpty() && sha8.equals(localHash, ignoreCase = true)
-            val isNewByCode = rawRemoteCode > 0 && localVersionCode > 0 && rawRemoteCode > localVersionCode
-            val isNewBySemver = localVer != null && effectiveRemoteVer != null && compareSemver(effectiveRemoteVer, localVer) > 0
-            val isNewByCommitOnSameVer = !hashMatchesInstalled &&
-                sha8.isNotEmpty() &&
-                localHash.isNotEmpty() &&
-                localHash != "UNKNOWN" &&
-                (effectiveRemoteVer == null || localVer == null || compareSemver(effectiveRemoteVer, localVer) >= 0) &&
-                (installedTimestampMs <= 0L || commitEpochMs <= 0L || commitEpochMs > installedTimestampMs + 60_000L)
-
-            val isNew = !hashMatchesInstalled && (isNewByCode || isNewBySemver || isNewByCommitOnSameVer)
-
-            val rawChangelog = fetchRawChangelogOrEmpty()
-            val verStr = effectiveRemoteVer?.joinToString(".")
-            val label = when {
-                verStr != null && sha8.isNotEmpty() -> "v$verStr ($sha8)"
-                verStr != null -> "v$verStr"
-                sha8.isNotEmpty() -> sha8
-                else -> "v$rawRemoteCode"
-            }
-
-            // Prefer Releases page if a release exists, or Actions/Releases page when commit is ahead of latest release
-            val bestDownloadUrl = if (matchingRelease != null && verStr != null && matchingRelease.versionLabel.contains(verStr)) {
-                matchingRelease.downloadUrl
-            } else {
-                GITHUB_RELEASES_URL
-            }
-
-            return UpdateResult(
-                versionLabel = label,
-                hash = sha8.ifEmpty { label },
-                changelog = rawChangelog.ifEmpty { commitMessage.ifEmpty { "Nova atualização $label disponível." } },
-                publishedAt = commitIso,
-                downloadUrl = bestDownloadUrl,
-                releasePageUrl = GITHUB_RELEASES_URL,
-                isNewVersion = isNew
-            )
         }
 
         private fun isRemoteNewer(
@@ -342,27 +279,62 @@ class UpdateChecker(private val mActivity: Activity) : Runnable {
             return remoteHash.isNotEmpty() && !remoteHash.equals(localHash, ignoreCase = true)
         }
 
-        private fun pickBestApkAssetUrl(release: JSONObject, fallbackUrl: String): String {
-            val assets = release.optJSONArray("assets") ?: return fallbackUrl
+        private fun pickBestApkAssetOrNull(release: JSONObject): String? {
+            val assets = release.optJSONArray("assets") ?: return null
             val isBusinessFlavor = BuildConfig.FLAVOR.contains("business", ignoreCase = true)
             var fallbackApk: String? = null
             for (i in 0 until assets.length()) {
                 val asset = assets.optJSONObject(i) ?: continue
                 val name = asset.optString("name", "")
                 val url = asset.optString("browser_download_url", "")
+                val state = asset.optString("state", "")
                 if (!name.endsWith(".apk", ignoreCase = true) || url.isBlank()) continue
+                if (state.isNotEmpty() && !state.equals("uploaded", ignoreCase = true)) continue
                 if (fallbackApk == null) fallbackApk = url
                 val isBizAsset = name.contains("Business", ignoreCase = true)
                 if (isBusinessFlavor == isBizAsset) {
                     return url
                 }
             }
-            return fallbackApk ?: fallbackUrl
+            return fallbackApk
         }
 
-        private fun fetchRawChangelogOrEmpty(): String = runCatching {
+        private fun fetchApkFromExpandedAssets(rawTagSegment: String): Pair<Boolean, String?> {
+            val assetsUrl = "https://github.com/$REPO_SLUG/releases/expanded_assets/$rawTagSegment"
+            return runCatching {
+                httpClient.newCall(buildGithubRequest(assetsUrl, isApi = false)).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use Pair(false, null)
+                    val html = resp.body.string()
+                    val isBusinessFlavor = BuildConfig.FLAVOR.contains("business", ignoreCase = true)
+                    var fallbackApk: String? = null
+                    for (match in EXPANDED_ASSETS_APK_REGEX.findAll(html)) {
+                        val rawHref = match.groupValues[1].trim()
+                        if (rawHref.isEmpty()) continue
+                        val fullUrl = if (rawHref.startsWith("http", ignoreCase = true)) {
+                            rawHref
+                        } else {
+                            "https://github.com/${rawHref.trimStart('/')}"
+                        }
+                        val fileName = fullUrl.substringAfterLast('/')
+                        if (fallbackApk == null) fallbackApk = fullUrl
+                        val isBizAsset = fileName.contains("Business", ignoreCase = true)
+                        if (isBusinessFlavor == isBizAsset) {
+                            return@use Pair(true, fullUrl)
+                        }
+                    }
+                    Pair(true, fallbackApk)
+                }
+            }.getOrDefault(Pair(false, null))
+        }
+
+        private fun fetchMatchingRawChangelogOrEmpty(remoteVer: IntArray?): String = runCatching {
+            if (remoteVer == null) return@runCatching ""
+            val expectedVerStr = remoteVer.joinToString(".")
             httpClient.newCall(buildGithubRequest(RAW_CHANGELOG_MASTER, isApi = false)).execute().use { resp ->
-                if (resp.isSuccessful) resp.body.string().trim() else ""
+                if (!resp.isSuccessful) return@use ""
+                val text = resp.body.string().trim()
+                val firstLine = text.lineSequence().firstOrNull()?.trim().orEmpty()
+                if (firstLine.contains(expectedVerStr)) text else ""
             }
         }.getOrDefault("")
 

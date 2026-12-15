@@ -1,6 +1,8 @@
 package com.wmods.wppenhacer.xposed.features.privacy
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.SharedPreferences
 import android.view.View
 import android.view.ViewGroup
@@ -163,13 +165,24 @@ class HideChat(loader: ClassLoader, preferences: SharedPreferences) : Feature(lo
         if (view == null) return false
         if (view is HideView || collapsedArchiveViews.containsKey(view)) return true
         if (archivePreviewClass != null && archivePreviewClass.isInstance(view)) {
-            val act = Utils.getActivity(view.context)
+            val act = unwrapActivity(view.context)
             if (act == null || !act.javaClass.name.contains("ArchivedConversations", ignoreCase = true)) {
                 collapsedArchiveViews[view] = true
                 return true
             }
         }
         return false
+    }
+
+    private fun unwrapActivity(context: Context?): Activity? {
+        var ctx = context
+        var depth = 0
+        while (ctx is ContextWrapper && depth < 12) {
+            if (ctx is Activity) return ctx
+            ctx = ctx.baseContext
+            depth++
+        }
+        return ctx as? Activity
     }
 
     private fun containsArchivedViewRecursive(view: View?, archivePreviewClass: Class<*>?): Boolean {

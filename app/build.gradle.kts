@@ -40,8 +40,8 @@ android {
         minSdk = 28
         //noinspection OldTargetApi
         targetSdk = 34
-        versionCode = 191
-        versionName = "1.9.1 ($gitHash)"
+        versionCode = 192
+        versionName = "1.9.2 ($gitHash)"
         multiDexEnabled = true
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -243,7 +243,7 @@ afterEvaluate {
                             "shell",
                             "am",
                             "force-stop",
-                            project.properties["debug_package_name"]?.toString()
+                            project.findProperty("debug_package_name")?.toString()
                         )
                     }
                     delay(3000.milliseconds)
@@ -254,7 +254,7 @@ afterEvaluate {
                             "am",
                             "start",
                             "-n",
-                            "$(cmd package resolve-activity --brief ${project.properties["debug_package_name"]} | tail -n 1)"
+                            "$(cmd package resolve-activity --brief ${project.findProperty("debug_package_name")} | tail -n 1)"
                         )
                     }
                 }
