@@ -9,3 +9,5 @@
 * Fixed Unselected Media Capture (Strict Selected/Marked Media & Real 4+ Album Isolation):
   - Removed the 15-second neighbor window scan and unselected chat scan in `StickerBotFeature.kt` (now strictly uses WhatsApp's official `message_association` and `message_group_id > 0` for genuine 4+ Album bubbles, and converts ONLY the 1 marked item when marking a single media or an item inside an opened album)
   - Hardened `ContextMenuActionProvider.kt` to stop at the long-pressed `ConversationRow` without scanning chat `Map`/delegate caches
+* Fixed Automatic & In-App Update Checker (`UpdateChecker.kt` & `HomeFragment.kt`):
+  - Fixed GitHub branch endpoint (`commits/master` instead of non-existent `commits/main` HTTP 422), removed early stop when `releases/latest` had same SemVer as installed APK, fixed Android 11–16 `PackageManager` visibility failure inside WhatsApp, added CGNAT rate-limit-free raw/redirect fallback, direct flavor `.apk` download link, and auto-publish Release on `master` version push

@@ -2,6 +2,12 @@ name: Release
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - master
+    paths:
+      - 'app/build.gradle.kts'
+      - 'changelog.txt'
 
 jobs:
   release:

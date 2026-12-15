@@ -32,6 +32,7 @@ import com.wmods.wppenhacer.ui.fragments.base.BaseFragment
 import com.wmods.wppenhacer.utils.RootDiagnostics
 import com.wmods.wppenhacer.xposed.core.FeatureLoader
 import com.wmods.wppenhacer.xposed.utils.Utils
+import io.noties.markwon.Markwon
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -43,7 +44,9 @@ class HomeFragment : BaseFragment() {
 
     private var _binding: FragmentHomeBinding? = null
     private val binding get() = _binding!!
-    private var latestUpdateUrl: String = UpdateChecker.TELEGRAM_UPDATE_URL
+    private var latestUpdateUrl: String = UpdateChecker.GITHUB_RELEASES_URL
+    private var latestUpdateResult: UpdateChecker.UpdateResult? = null
+    private var lastHomeUpdateCheckMs: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -103,7 +106,13 @@ class HomeFragment : BaseFragment() {
 
         binding.updateCard.setOnClickListener { view ->
             animateClick(view)
-            Utils.openLink(requireActivity(), latestUpdateUrl)
+            val info = latestUpdateResult
+            if (info != null && info.isNewVersion) {
+                showHomeUpdateDialog(info)
+            } else {
+                Toast.makeText(requireContext(), "Verificando atualizações no GitHub...", Toast.LENGTH_SHORT).show()
+                checkForUpdates(userInitiated = true)
+            }
         }
 
         binding.diagBtn.setOnClickListener { view ->
@@ -157,6 +166,9 @@ class HomeFragment : BaseFragment() {
         super.onResume()
         setDisplayHomeAsUpEnabled(false)
         updatePackageStatuses(requireContext())
+        if (System.currentTimeMillis() - lastHomeUpdateCheckMs >= 20_000L) {
+            checkForUpdates(userInitiated = false)
+        }
     }
 
     private fun receiverBroadcastBusiness(context: Context, intent: Intent) {
@@ -336,26 +348,50 @@ class HomeFragment : BaseFragment() {
         activity.sendBroadcast(checkWpp)
     }
 
-    private fun checkForUpdates() {
-        if (context == null) return
+    private fun checkForUpdates(userInitiated: Boolean = false) {
+        val act = activity ?: return
+        lastHomeUpdateCheckMs = System.currentTimeMillis()
         binding.updateSummary.text = getString(R.string.current_version_s, BuildConfig.VERSION_NAME)
 
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val result = UpdateChecker.checkLatest(BuildConfig.VERSION_NAME)
+                val installedTs = UpdateChecker.resolveInstalledModuleTimestampMs(act)
+                val result = UpdateChecker.checkLatest(
+                    currentVersionName = BuildConfig.VERSION_NAME,
+                    installedTimestampMs = installedTs,
+                    currentVersionCode = BuildConfig.VERSION_CODE
+                )
+                latestUpdateResult = result
                 if (result == null) {
                     updateCardState(success = false, isUpToDate = false, newVersion = null)
+                    if (userInitiated) {
+                        withContext(Dispatchers.Main) {
+                            if (isAdded) {
+                                Toast.makeText(requireContext(), R.string.update_check_failed, Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
                 } else {
                     latestUpdateUrl = if (result.isNewVersion) {
                         result.downloadUrl
                     } else {
-                        UpdateChecker.TELEGRAM_UPDATE_URL
+                        UpdateChecker.GITHUB_RELEASES_URL
                     }
                     updateCardState(
                         success = true,
                         isUpToDate = !result.isNewVersion,
                         newVersion = result.versionLabel
                     )
+                    if (userInitiated) {
+                        withContext(Dispatchers.Main) {
+                            if (!isAdded) return@withContext
+                            if (result.isNewVersion) {
+                                showHomeUpdateDialog(result)
+                            } else {
+                                Toast.makeText(requireContext(), R.string.up_to_date, Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
                 }
             } catch (_: UnknownHostException) {
                 updateCardState(success = false, isUpToDate = false, newVersion = null)
@@ -363,6 +399,27 @@ class HomeFragment : BaseFragment() {
                 updateCardState(success = false, isUpToDate = false, newVersion = null)
             }
         }
+    }
+
+    private fun showHomeUpdateDialog(info: UpdateChecker.UpdateResult) {
+        val act = activity ?: return
+        val markwon = Markwon.create(act)
+        val md = buildString {
+            append("📦 **Nova versão:** `").append(info.versionLabel).append("`\n")
+            append("📱 **Instalada:** `").append(BuildConfig.VERSION_NAME).append("`\n\n")
+            append("### Novidades\n\n").append(info.changelog)
+        }
+        MaterialAlertDialogBuilder(act)
+            .setTitle(R.string.update_dialog_title)
+            .setMessage(markwon.toMarkdown(md))
+            .setNegativeButton(R.string.cancel, null)
+            .setNeutralButton("GitHub") { _, _ ->
+                Utils.openLink(act, info.releasePageUrl)
+            }
+            .setPositiveButton(R.string.update_now) { _, _ ->
+                Utils.openLink(act, info.downloadUrl)
+            }
+            .show()
     }
 
     private suspend fun updateCardState(
