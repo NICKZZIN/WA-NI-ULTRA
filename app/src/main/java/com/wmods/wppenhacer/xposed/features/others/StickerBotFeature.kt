@@ -3253,7 +3253,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         allowChildToExpandParent: Boolean
     ): Pair<List<AlbumRowMeta>, Boolean> {
         if (!db.isOpen || anchorRowId <= 0L) return Pair(emptyList(), false)
-        return runCatching {
+        return runCatching<Pair<List<AlbumRowMeta>, Boolean>> {
             val childIds = LinkedHashSet<Long>()
             var isChildOfAlbum = false
 
@@ -3297,7 +3297,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 }
             }
 
-            if (childIds.size < 4) return@runCatching Pair(emptyList(), isChildOfAlbum)
+            if (childIds.size < 4) return@runCatching Pair(emptyList<AlbumRowMeta>(), isChildOfAlbum)
 
             val idListSql = childIds.joinToString(",")
             val out = ArrayList<AlbumRowMeta>(childIds.size)
@@ -3319,7 +3319,8 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                     )
                 }
             }
-            if (out.size >= 4) Pair(out, isChildOfAlbum) else Pair(emptyList(), isChildOfAlbum)
+            val resultList: List<AlbumRowMeta> = if (out.size >= 4) out else emptyList()
+            Pair(resultList, isChildOfAlbum)
         }.getOrDefault(Pair(emptyList(), false))
     }
 
@@ -3330,7 +3331,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         forwardOnly: Boolean
     ): List<AlbumRowMeta> {
         if (!db.isOpen || chatRowId <= 0L || anchorRowId <= 0L) return emptyList()
-        return runCatching {
+        return runCatching<List<AlbumRowMeta>> {
             var groupId = 0L
             db.rawQuery(
                 "SELECT COALESCE(message_group_id, 0) FROM message WHERE _id = ? AND chat_row_id = ? LIMIT 1",
@@ -3338,7 +3339,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
             ).use { c ->
                 if (c.moveToFirst()) groupId = c.getLong(0)
             }
-            if (groupId <= 0L) return@runCatching emptyList()
+            if (groupId <= 0L) return@runCatching emptyList<AlbumRowMeta>()
 
             val out = ArrayList<AlbumRowMeta>(16)
             val sql = if (forwardOnly) {
