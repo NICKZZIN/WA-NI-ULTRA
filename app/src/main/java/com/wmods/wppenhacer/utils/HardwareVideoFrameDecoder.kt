@@ -197,7 +197,7 @@ object HardwareVideoFrameDecoder {
                         decoder.releaseOutputBuffer(outIdx, shouldRender)
 
                         if (shouldRender) {
-                            if (glSurface.awaitNewImage(550L)) {
+                            if (glSurface.awaitNewImage(1200L)) {
                                 glSurface.drawIntoBitmap(reusableRawBmp)
 
                                 if (anchorOriginUs < 0L) {

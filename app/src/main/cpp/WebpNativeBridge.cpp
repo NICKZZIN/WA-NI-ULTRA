@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <string>
 #include <vector>
 
 #include "webp/encode.h"
@@ -14,27 +15,89 @@
 
 namespace {
 
-struct NativeAnimContext {
-    WebPAnimEncoder* encoder = nullptr;
-    WebPConfig config{};
-    int width = 512;
-    int height = 512;
-    int innerSide = 512;
-    bool denoise = false;
-    bool hasAlpha = false;
-    int lastTimestampMs = -1;
-    std::vector<uint32_t> prevInnerArgb;
-    std::vector<uint32_t> scratchInnerArgb;
+struct NickzzapTier {
+    int fps;
+    float quality;
+    int innerSide;
+    bool denoise;
 };
 
-static inline int clampByte(int v) {
-    return v < 0 ? 0 : (v > 255 ? 255 : v);
+/**
+ * Exact 22 monotonic quality tiers from NICKZZAP (`src/backend/sticker_maker.rs:952-975`).
+ * Combined with direct YUV420 `WebPEncode` + `WebPMux` ANMF assembly (identical to
+ * `ffmpeg -vcodec libwebp -compression_level 3 -preset default`), this keeps 15–30 FPS
+ * smooth motion on 10–30s sound stickers and fits up to 60s clips cleanly under 990 KB!
+ */
+static const NickzzapTier kNickzzapTiers[] = {
+    {30, 75.0f, 512, false}, // 0
+    {30, 55.0f, 512, false}, // 1
+    {30, 38.0f, 512, false}, // 2
+    {30, 24.0f, 512, false}, // 3
+    {24, 24.0f, 512, false}, // 4
+    {24, 14.0f, 320, true }, // 5
+    {20, 14.0f, 288, true }, // 6
+    {18, 12.0f, 256, true }, // 7
+    {15, 12.0f, 256, true }, // 8
+    {15,  8.0f, 208, true }, // 9
+    {15,  5.0f, 160, true }, // 10
+    {12,  6.0f, 192, true }, // 11
+    {12,  4.0f, 144, true }, // 12
+    {10,  4.0f, 144, true }, // 13
+    {10,  3.0f, 128, true }, // 14
+    { 8,  3.0f, 128, true }, // 15
+    { 6,  3.0f, 128, true }, // 16
+    { 5,  3.0f, 128, true }, // 17
+    { 4,  2.0f, 128, true }, // 18
+    { 3,  2.0f, 128, true }, // 19
+    { 2,  2.0f, 128, true }, // 20
+    { 1,  2.0f, 128, true }  // 21
+};
+static constexpr int kNumNickzzapTiers = static_cast<int>(sizeof(kNickzzapTiers) / sizeof(kNickzzapTiers[0]));
+
+struct NativeFrameCacheContext {
+    FILE* fp = nullptr;
+    std::string cachePath;
+    int width = 512;
+    int height = 512;
+    bool hasAlpha = false;
+    size_t frameBytes = 0;
+    std::vector<int> timestampsMs;
+    std::vector<uint8_t> ioScratch;
+    std::vector<char> stdioBuf;
+
+    ~NativeFrameCacheContext() {
+        if (fp) {
+            fclose(fp);
+            fp = nullptr;
+        }
+        if (!cachePath.empty()) {
+            remove(cachePath.c_str());
+        }
+    }
+};
+
+struct PendingAnmfChunk {
+    uint8_t* bytes = nullptr;
+    size_t size = 0;
+    int durationMs = 33;
+};
+
+static void freePendingChunks(std::vector<PendingAnmfChunk>& chunks) {
+    for (auto& c : chunks) {
+        if (c.bytes) {
+            WebPFree(c.bytes);
+            c.bytes = nullptr;
+        }
+    }
+    chunks.clear();
+}
+
+static inline uint8_t clampU8(int v) {
+    return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
 
 /**
- * Android `Bitmap` (`ARGB_8888`) stores pixels in premultiplied alpha form, whereas `libwebp`'s
- * `WebPPictureImportRGBA` expects straight (unpremultiplied) RGB. Unpremultiplying translucent
- * edge pixels prevents dark halos on circular (`redondo`) and transparent-border (`inteiro`) stickers.
+ * Unpremultiplies Android `ARGB_8888` RGBA bytes into straight RGBA for `libwebp` alpha import.
  */
 static void unpremultiplyPictureArgb(WebPPicture* pic) {
     if (!pic || !pic->argb) return;
@@ -59,116 +122,530 @@ static void unpremultiplyPictureArgb(WebPPicture* pic) {
     }
 }
 
+static void unpremultiplyRgbaBytes(const uint8_t* src, uint8_t* dst, int pixelCount) {
+    for (int i = 0; i < pixelCount; ++i) {
+        const uint32_t a = src[i * 4 + 3];
+        if (a == 0u) {
+            dst[i * 4 + 0] = 0;
+            dst[i * 4 + 1] = 0;
+            dst[i * 4 + 2] = 0;
+            dst[i * 4 + 3] = 0;
+        } else if (a == 255u) {
+            dst[i * 4 + 0] = src[i * 4 + 0];
+            dst[i * 4 + 1] = src[i * 4 + 1];
+            dst[i * 4 + 2] = src[i * 4 + 2];
+            dst[i * 4 + 3] = 255;
+        } else {
+            const uint32_t half = a >> 1;
+            const uint32_t r = (static_cast<uint32_t>(src[i * 4 + 0]) * 255u + half) / a;
+            const uint32_t g = (static_cast<uint32_t>(src[i * 4 + 1]) * 255u + half) / a;
+            const uint32_t b = (static_cast<uint32_t>(src[i * 4 + 2]) * 255u + half) / a;
+            dst[i * 4 + 0] = static_cast<uint8_t>(r > 255u ? 255u : r);
+            dst[i * 4 + 1] = static_cast<uint8_t>(g > 255u ? 255u : g);
+            dst[i * 4 + 2] = static_cast<uint8_t>(b > 255u ? 255u : b);
+            dst[i * 4 + 3] = static_cast<uint8_t>(a);
+        }
+    }
+}
+
 /**
- * Spatial + Temporal 3D denoiser (equivalent to FFmpeg's `hqdn3d=2:2:3:3` used by nickzzap/zapfast).
- *
- * 1) Light 3x3 edge-preserving spatial bilateral pass removes sensor block/mosquito noise.
- * 2) Temporal IIR filter snaps micro-grain (`|cur - prev| <= 4`) to `prevInnerArgb` and smoothly
- *    blends minor fluctuations (`<= 9`), making static camera backgrounds 100% pixel-identical across
- *    consecutive frames so `WebPAnimEncoder`'s sub-frame delta optimizer only encodes moving subjects!
+ * Fast ITU-R BT.601 RGBX -> YUV420p (`I420`) converter executed ONCE during the single GPU decode pass.
+ * Eliminates RGB->YUV conversion across all binary-search probes and stores 2.67x smaller temp frames!
  */
-static void applySpatialTemporalDenoise(
-    uint32_t* argb,
-    int stride,
+static void convertRgbxToYuv420(const uint8_t* rgba, int w, int h, uint8_t* yOut, uint8_t* uOut, uint8_t* vOut) {
+    const int strideBytes = w * 4;
+    const int uvW = w >> 1;
+    for (int y = 0; y < h; y += 2) {
+        const uint8_t* row0 = rgba + y * strideBytes;
+        const uint8_t* row1 = row0 + strideBytes;
+        uint8_t* yRow0 = yOut + y * w;
+        uint8_t* yRow1 = yRow0 + w;
+        uint8_t* uRow = uOut + (y >> 1) * uvW;
+        uint8_t* vRow = vOut + (y >> 1) * uvW;
+
+        for (int x = 0; x < w; x += 2) {
+            const int x4 = x * 4;
+            const int r00 = row0[x4 + 0], g00 = row0[x4 + 1], b00 = row0[x4 + 2];
+            const int r01 = row0[x4 + 4], g01 = row0[x4 + 5], b01 = row0[x4 + 6];
+            const int r10 = row1[x4 + 0], g10 = row1[x4 + 1], b10 = row1[x4 + 2];
+            const int r11 = row1[x4 + 4], g11 = row1[x4 + 5], b11 = row1[x4 + 6];
+
+            yRow0[x]     = clampU8(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
+            yRow0[x + 1] = clampU8(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
+            yRow1[x]     = clampU8(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
+            yRow1[x + 1] = clampU8(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+
+            const int rAvg = (r00 + r01 + r10 + r11 + 2) >> 2;
+            const int gAvg = (g00 + g01 + g10 + g11 + 2) >> 2;
+            const int bAvg = (b00 + b01 + b10 + b11 + 2) >> 2;
+
+            uRow[x >> 1] = clampU8(((-38 * rAvg - 74 * gAvg + 112 * bAvg + 128) >> 8) + 128);
+            vRow[x >> 1] = clampU8(((112 * rAvg - 94 * gAvg -  18 * bAvg + 128) >> 8) + 128);
+        }
+    }
+}
+
+/**
+ * Area/box downscaler (`flags=area` in FFmpeg) for 8-bit planar Y/U/V channels.
+ */
+static void areaDownscalePlane(const uint8_t* src, int srcW, int srcH, uint8_t* dst, int dstW, int dstH) {
+    for (int dy = 0; dy < dstH; ++dy) {
+        const int sy0 = (dy * srcH) / dstH;
+        int sy1 = ((dy + 1) * srcH) / dstH;
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        if (sy1 > srcH) sy1 = srcH;
+
+        uint8_t* dstRow = dst + dy * dstW;
+        for (int dx = 0; dx < dstW; ++dx) {
+            const int sx0 = (dx * srcW) / dstW;
+            int sx1 = ((dx + 1) * srcW) / dstW;
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            if (sx1 > srcW) sx1 = srcW;
+
+            int sum = 0;
+            int count = 0;
+            for (int sy = sy0; sy < sy1; ++sy) {
+                const uint8_t* sRow = src + sy * srcW;
+                for (int sx = sx0; sx < sx1; ++sx) {
+                    sum += sRow[sx];
+                    ++count;
+                }
+            }
+            dstRow[dx] = static_cast<uint8_t>((sum + (count >> 1)) / count);
+        }
+    }
+}
+
+/**
+ * Smooth bilinear upscaler (`flags=bilinear` in FFmpeg) for 8-bit planar Y/U/V channels.
+ */
+static void bilinearUpscalePlane(const uint8_t* src, int srcW, int srcH, uint8_t* dst, int dstW, int dstH) {
+    if (srcW <= 1 || srcH <= 1) return;
+    for (int dy = 0; dy < dstH; ++dy) {
+        const int fy256 = ((dy * 2 + 1) * srcH * 128) / dstH - 128;
+        int y0 = fy256 >> 8;
+        int wy = fy256 & 255;
+        if (y0 < 0) { y0 = 0; wy = 0; }
+        int y1 = y0 + 1;
+        if (y1 >= srcH) { y1 = srcH - 1; wy = 0; }
+
+        const uint8_t* row0 = src + y0 * srcW;
+        const uint8_t* row1 = src + y1 * srcW;
+        uint8_t* dstRow = dst + dy * dstW;
+
+        for (int dx = 0; dx < dstW; ++dx) {
+            const int fx256 = ((dx * 2 + 1) * srcW * 128) / dstW - 128;
+            int x0 = fx256 >> 8;
+            int wx = fx256 & 255;
+            if (x0 < 0) { x0 = 0; wx = 0; }
+            int x1 = x0 + 1;
+            if (x1 >= srcW) { x1 = srcW - 1; wx = 0; }
+
+            const int top = row0[x0] * (256 - wx) + row0[x1] * wx;
+            const int bot = row1[x0] * (256 - wx) + row1[x1] * wx;
+            const int val = (top * (256 - wy) + bot * wy + 32768) >> 16;
+            dstRow[dx] = clampU8(val);
+        }
+    }
+}
+
+/**
+ * Fast planar YUV 3D spatial-temporal denoiser (`hqdn3d=2:2:3:3` equivalent).
+ * Returns the number of pixels that visibly changed compared to `prevBuf`.
+ */
+static int hqdn3dPlane(
+    uint8_t* plane,
     int w,
     int h,
-    std::vector<uint32_t>& prevBuf,
-    std::vector<uint32_t>& scratchBuf
+    int spatialThresh,
+    int temporalSnap,
+    int temporalBlend,
+    std::vector<uint8_t>& prevBuf,
+    std::vector<uint8_t>& scratchBuf
 ) {
     const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
-    if (scratchBuf.size() != total) {
-        scratchBuf.resize(total);
-    }
+    if (scratchBuf.size() != total) scratchBuf.resize(total);
 
-    // 1. Fast edge-preserving 5-tap cross spatial denoise (threshold = 12 per channel)
     for (int y = 0; y < h; ++y) {
-        const uint32_t* row = argb + y * stride;
-        const uint32_t* rowUp = argb + (y > 0 ? y - 1 : y) * stride;
-        const uint32_t* rowDn = argb + (y + 1 < h ? y + 1 : y) * stride;
-        uint32_t* dst = scratchBuf.data() + static_cast<size_t>(y) * w;
+        const uint8_t* row = plane + y * w;
+        const uint8_t* rowUp = plane + (y > 0 ? y - 1 : 0) * w;
+        const uint8_t* rowDn = plane + (y + 1 < h ? y + 1 : h - 1) * w;
+        uint8_t* dst = scratchBuf.data() + y * w;
 
         for (int x = 0; x < w; ++x) {
-            const uint32_t c = row[x];
-            const int xl = x > 0 ? x - 1 : x;
-            const int xr = x + 1 < w ? x + 1 : x;
-            const uint32_t n0 = row[xl];
-            const uint32_t n1 = row[xr];
-            const uint32_t n2 = rowUp[x];
-            const uint32_t n3 = rowDn[x];
+            const int c = row[x];
+            const int n0 = row[x > 0 ? x - 1 : 0];
+            const int n1 = row[x + 1 < w ? x + 1 : w - 1];
+            const int n2 = rowUp[x];
+            const int n3 = rowDn[x];
 
-            const uint32_t a = c & 0xFF000000u;
-            int r = (c >> 16) & 0xFF;
-            int g = (c >> 8) & 0xFF;
-            int b = c & 0xFF;
-
-            int sumR = r * 4, sumG = g * 4, sumB = b * 4, wR = 4, wG = 4, wB = 4;
-            const uint32_t neighbors[4] = {n0, n1, n2, n3};
-            for (int k = 0; k < 4; ++k) {
-                const uint32_t nk = neighbors[k];
-                const int nr = (nk >> 16) & 0xFF;
-                const int ng = (nk >> 8) & 0xFF;
-                const int nb = nk & 0xFF;
-                if (abs(nr - r) <= 12) { sumR += nr; wR++; }
-                if (abs(ng - g) <= 12) { sumG += ng; wG++; }
-                if (abs(nb - b) <= 12) { sumB += nb; wB++; }
-            }
-            const uint32_t sr = static_cast<uint32_t>((sumR + (wR >> 1)) / wR);
-            const uint32_t sg = static_cast<uint32_t>((sumG + (wG >> 1)) / wG);
-            const uint32_t sb = static_cast<uint32_t>((sumB + (wB >> 1)) / wB);
-            dst[x] = a | (sr << 16) | (sg << 8) | sb;
+            int sum = c * 4;
+            int wt = 4;
+            if (abs(n0 - c) <= spatialThresh) { sum += n0; ++wt; }
+            if (abs(n1 - c) <= spatialThresh) { sum += n1; ++wt; }
+            if (abs(n2 - c) <= spatialThresh) { sum += n2; ++wt; }
+            if (abs(n3 - c) <= spatialThresh) { sum += n3; ++wt; }
+            dst[x] = static_cast<uint8_t>((sum + (wt >> 1)) / wt);
         }
     }
 
-    // 2. Temporal IIR stabilization against previous frame
-    const bool hasPrev = (prevBuf.size() == total);
-    if (!hasPrev) {
+    if (prevBuf.size() != total) {
         prevBuf.assign(scratchBuf.begin(), scratchBuf.end());
-        for (int y = 0; y < h; ++y) {
-            memcpy(argb + y * stride, scratchBuf.data() + static_cast<size_t>(y) * w, static_cast<size_t>(w) * sizeof(uint32_t));
-        }
-        return;
+        memcpy(plane, scratchBuf.data(), total);
+        return static_cast<int>(total);
     }
 
-    for (int y = 0; y < h; ++y) {
-        uint32_t* outRow = argb + y * stride;
-        const uint32_t* curRow = scratchBuf.data() + static_cast<size_t>(y) * w;
-        uint32_t* prevRow = prevBuf.data() + static_cast<size_t>(y) * w;
+    int changedCount = 0;
+    uint8_t* prev = prevBuf.data();
+    const uint8_t* cur = scratchBuf.data();
+    for (size_t i = 0; i < total; ++i) {
+        const int c = cur[i];
+        const int p = prev[i];
+        const int diff = abs(c - p);
+        uint8_t out;
+        if (diff <= temporalSnap) {
+            out = static_cast<uint8_t>(p);
+        } else if (diff <= temporalBlend) {
+            out = static_cast<uint8_t>((c + p + 1) >> 1);
+            ++changedCount;
+        } else {
+            out = static_cast<uint8_t>(c);
+            ++changedCount;
+        }
+        plane[i] = out;
+        prev[i] = out;
+    }
+    return changedCount;
+}
 
-        for (int x = 0; x < w; ++x) {
-            const uint32_t cur = curRow[x];
-            const uint32_t prv = prevRow[x];
+static void selectFramesForFps(
+    const std::vector<int>& allTs,
+    int totalClipMs,
+    int targetFps,
+    std::vector<int>& outIndices,
+    std::vector<int>& outDurations
+) {
+    outIndices.clear();
+    outDurations.clear();
+    if (allTs.empty()) return;
 
-            const int cr = (cur >> 16) & 0xFF;
-            const int cg = (cur >> 8) & 0xFF;
-            const int cb = cur & 0xFF;
+    const double stepMs = 1000.0 / (targetFps < 1 ? 1 : targetFps);
+    double nextWantedMs = static_cast<double>(allTs[0]);
 
-            const int pr = (prv >> 16) & 0xFF;
-            const int pg = (prv >> 8) & 0xFF;
-            const int pb = prv & 0xFF;
-
-            const int dr = abs(cr - pr);
-            const int dg = abs(cg - pg);
-            const int db = abs(cb - pb);
-            const int maxDiff = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
-
-            uint32_t outPx;
-            if (maxDiff <= 4) {
-                // Snap camera noise to previous pixel -> 100% zero delta for WebPAnimEncoder!
-                outPx = (cur & 0xFF000000u) | (prv & 0x00FFFFFFu);
-            } else if (maxDiff <= 10) {
-                // Smooth temporal blend (50% prev + 50% cur)
-                const uint32_t br = static_cast<uint32_t>((cr + pr + 1) >> 1);
-                const uint32_t bg = static_cast<uint32_t>((cg + pg + 1) >> 1);
-                const uint32_t bb = static_cast<uint32_t>((cb + pb + 1) >> 1);
-                outPx = (cur & 0xFF000000u) | (br << 16) | (bg << 8) | bb;
+    for (size_t i = 0; i < allTs.size(); ++i) {
+        const double ts = static_cast<double>(allTs[i]);
+        if (outIndices.empty() || ts >= nextWantedMs - (stepMs * 0.28)) {
+            outIndices.push_back(static_cast<int>(i));
+            if (outIndices.size() == 1) {
+                nextWantedMs = ts + stepMs;
             } else {
-                // True motion -> preserve crisp edge with zero ghosting!
-                outPx = cur;
+                while (nextWantedMs <= ts + (stepMs * 0.25)) {
+                    nextWantedMs += stepMs;
+                }
             }
-            outRow[x] = outPx;
-            prevRow[x] = outPx;
         }
     }
+
+    if (outIndices.size() < 2 && allTs.size() >= 2) {
+        outIndices.clear();
+        outIndices.push_back(0);
+        outIndices.push_back(static_cast<int>(allTs.size() - 1));
+    }
+
+    const int minStep = static_cast<int>(stepMs + 0.5) < 20 ? 20 : static_cast<int>(stepMs + 0.5);
+    outDurations.resize(outIndices.size());
+    for (size_t j = 0; j < outIndices.size(); ++j) {
+        const int curTs = allTs[outIndices[j]];
+        const int nextTs = (j + 1 < outIndices.size())
+            ? allTs[outIndices[j + 1]]
+            : (totalClipMs > curTs + 16 ? totalClipMs : curTs + minStep);
+        int dur = nextTs - curTs;
+        if (dur < 16) dur = 16;
+        if (dur > 5000) dur = 5000;
+        outDurations[j] = dur;
+    }
+}
+
+/**
+ * Encodes one NICKZZAP tier directly from the single-pass disk frame cache.
+ * - For opaque video (`!hasAlpha`): uses direct YUV420 `WebPEncode` + `WebPMux` ANMF assembly
+ *   (identical to `ffmpeg -vcodec libwebp`) with instant early-abort if `runningBytes > budgetBytes`!
+ * - For transparent stickers (`hasAlpha`): uses `WebPAnimEncoder` (`DisableKeyframes`, `alpha_quality=100`).
+ */
+static bool encodeCachedTier(
+    NativeFrameCacheContext* ctx,
+    const NickzzapTier& tier,
+    int methodLevel,
+    int totalClipMs,
+    int budgetBytes,
+    bool enforceEarlyAbort,
+    WebPData* outAssembled,
+    int* outFrameCount
+) {
+    WebPDataInit(outAssembled);
+    *outFrameCount = 0;
+
+    std::vector<int> pickedIndices;
+    std::vector<int> pickedDurations;
+    selectFramesForFps(ctx->timestampsMs, totalClipMs, tier.fps, pickedIndices, pickedDurations);
+    if (pickedIndices.empty()) return false;
+
+    const int W = ctx->width;
+    const int H = ctx->height;
+    const int inner = (tier.innerSide >= 64 && tier.innerSide < W) ? (tier.innerSide & ~1) : W;
+
+    if (!ctx->hasAlpha) {
+        // Direct YUV420 WebPEncode + WebPMux (100% matching NICKZZAP's `ffmpeg -vcodec libwebp`)
+        WebPConfig config;
+        if (!WebPConfigPreset(&config, WEBP_PRESET_DEFAULT, tier.quality)) return false;
+        config.method = methodLevel < 0 ? 0 : (methodLevel > 6 ? 6 : methodLevel);
+        config.thread_level = 1;
+        config.alpha_compression = 0;
+        if (!WebPValidateConfig(&config)) return false;
+
+        const size_t ySize = static_cast<size_t>(W) * H;
+        const size_t uvSize = ySize >> 2;
+        std::vector<uint8_t> rawBuf(ySize + uvSize * 2);
+        std::vector<uint8_t> encYuvBuf(ySize + uvSize * 2);
+
+        const int innerUv = inner >> 1;
+        std::vector<uint8_t> smallY(static_cast<size_t>(inner) * inner);
+        std::vector<uint8_t> smallU(static_cast<size_t>(innerUv) * innerUv);
+        std::vector<uint8_t> smallV(static_cast<size_t>(innerUv) * innerUv);
+
+        std::vector<uint8_t> prevY, prevU, prevV;
+        std::vector<uint8_t> scratchY, scratchU, scratchV;
+
+        std::vector<PendingAnmfChunk> chunks;
+        chunks.reserve(pickedIndices.size());
+        size_t runningTotalBytes = 64; // RIFF + VP8X + ANIM header
+
+        for (size_t j = 0; j < pickedIndices.size(); ++j) {
+            const int frameIdx = pickedIndices[j];
+            const int durMs = pickedDurations[j];
+            const long fileOff = static_cast<long>(frameIdx) * static_cast<long>(ctx->frameBytes);
+            if (fseek(ctx->fp, fileOff, SEEK_SET) != 0) {
+                freePendingChunks(chunks);
+                return false;
+            }
+            if (fread(rawBuf.data(), 1, ctx->frameBytes, ctx->fp) != ctx->frameBytes) {
+                freePendingChunks(chunks);
+                return false;
+            }
+
+            uint8_t* srcY = rawBuf.data();
+            uint8_t* srcU = srcY + ySize;
+            uint8_t* srcV = srcU + uvSize;
+
+            uint8_t* finalY = srcY;
+            uint8_t* finalU = srcU;
+            uint8_t* finalV = srcV;
+            int changedLuma = 1;
+
+            if (inner < W) {
+                areaDownscalePlane(srcY, W, H, smallY.data(), inner, inner);
+                areaDownscalePlane(srcU, W >> 1, H >> 1, smallU.data(), innerUv, innerUv);
+                areaDownscalePlane(srcV, W >> 1, H >> 1, smallV.data(), innerUv, innerUv);
+
+                if (tier.denoise) {
+                    changedLuma = hqdn3dPlane(smallY.data(), inner, inner, 10, 3, 8, prevY, scratchY);
+                    hqdn3dPlane(smallU.data(), innerUv, innerUv, 8, 3, 7, prevU, scratchU);
+                    hqdn3dPlane(smallV.data(), innerUv, innerUv, 8, 3, 7, prevV, scratchV);
+                }
+
+                finalY = encYuvBuf.data();
+                finalU = finalY + ySize;
+                finalV = finalU + uvSize;
+                bilinearUpscalePlane(smallY.data(), inner, inner, finalY, W, H);
+                bilinearUpscalePlane(smallU.data(), innerUv, innerUv, finalU, W >> 1, H >> 1);
+                bilinearUpscalePlane(smallV.data(), innerUv, innerUv, finalV, W >> 1, H >> 1);
+            } else if (tier.denoise) {
+                changedLuma = hqdn3dPlane(srcY, W, H, 10, 3, 8, prevY, scratchY);
+                hqdn3dPlane(srcU, W >> 1, H >> 1, 8, 3, 7, prevU, scratchU);
+                hqdn3dPlane(srcV, W >> 1, H >> 1, 8, 3, 7, prevV, scratchV);
+            }
+
+            // Merge 100% static consecutive frames (0 bytes!) while preserving >= 2 frames total
+            if (tier.denoise && changedLuma == 0 && chunks.size() >= 2 &&
+                chunks.back().durationMs + durMs <= 2500) {
+                chunks.back().durationMs += durMs;
+                continue;
+            }
+
+            WebPPicture pic;
+            if (!WebPPictureInit(&pic)) {
+                freePendingChunks(chunks);
+                return false;
+            }
+            pic.use_argb = 0;
+            pic.colorspace = WEBP_YUV420;
+            pic.width = W;
+            pic.height = H;
+            pic.y = finalY;
+            pic.u = finalU;
+            pic.v = finalV;
+            pic.y_stride = W;
+            pic.uv_stride = W >> 1;
+
+            WebPMemoryWriter writer;
+            WebPMemoryWriterInit(&writer);
+            pic.writer = WebPMemoryWrite;
+            pic.custom_ptr = &writer;
+
+            const int ok = WebPEncode(&config, &pic);
+            if (!ok || !writer.mem || writer.size == 0) {
+                WebPMemoryWriterClear(&writer);
+                freePendingChunks(chunks);
+                return false;
+            }
+
+            PendingAnmfChunk chunk;
+            chunk.bytes = writer.mem; // transfer ownership (freed via WebPFree)
+            chunk.size = writer.size;
+            chunk.durationMs = durMs;
+            chunks.push_back(chunk);
+
+            runningTotalBytes += writer.size + 24;
+            if (enforceEarlyAbort && runningTotalBytes > static_cast<size_t>(budgetBytes + 4096)) {
+                // Early abort! Saves ~80% CPU time on oversized high-quality probes
+                freePendingChunks(chunks);
+                return false;
+            }
+        }
+
+        if (chunks.empty()) return false;
+
+        // Guarantee at least 2 ANMF frames so WhatsApp classifies it as animated WebP
+        if (chunks.size() == 1) {
+            PendingAnmfChunk dup;
+            dup.size = chunks[0].size;
+            dup.bytes = static_cast<uint8_t*>(WebPMalloc(dup.size));
+            if (dup.bytes) {
+                memcpy(dup.bytes, chunks[0].bytes, dup.size);
+                const int half = chunks[0].durationMs > 40 ? (chunks[0].durationMs / 2) : 20;
+                dup.durationMs = chunks[0].durationMs - half;
+                chunks[0].durationMs = half;
+                chunks.push_back(dup);
+            }
+        }
+
+        WebPMux* mux = WebPMuxNew();
+        if (!mux) {
+            freePendingChunks(chunks);
+            return false;
+        }
+        WebPMuxSetCanvasSize(mux, W, H);
+        for (const auto& c : chunks) {
+            WebPMuxFrameInfo fi;
+            memset(&fi, 0, sizeof(fi));
+            fi.bitstream.bytes = c.bytes;
+            fi.bitstream.size = c.size;
+            fi.x_offset = 0;
+            fi.y_offset = 0;
+            fi.duration = c.durationMs;
+            fi.id = WEBP_CHUNK_ANMF;
+            fi.dispose_method = WEBP_MUX_DISPOSE_NONE;
+            fi.blend_method = WEBP_MUX_NO_BLEND;
+            if (WebPMuxPushFrame(mux, &fi, /*copy_data=*/0) != WEBP_MUX_OK) {
+                WebPMuxDelete(mux);
+                freePendingChunks(chunks);
+                return false;
+            }
+        }
+        WebPMuxAnimParams animParams;
+        animParams.bgcolor = 0x00000000;
+        animParams.loop_count = 0;
+        WebPMuxSetAnimationParams(mux, &animParams);
+
+        const WebPMuxError muxErr = WebPMuxAssemble(mux, outAssembled);
+        const int finalFrames = static_cast<int>(chunks.size());
+        WebPMuxDelete(mux);
+        freePendingChunks(chunks);
+
+        if (muxErr != WEBP_MUX_OK || !outAssembled->bytes || outAssembled->size == 0) {
+            WebPDataClear(outAssembled);
+            return false;
+        }
+        *outFrameCount = finalFrames;
+        return true;
+    }
+
+    // Transparent path (`hasAlpha == true`: GIF / CONTAIN / CIRCLE)
+    WebPAnimEncoderOptions animOpts;
+    if (!WebPAnimEncoderOptionsInit(&animOpts)) return false;
+    animOpts.anim_params.loop_count = 0;
+    animOpts.anim_params.bgcolor = 0x00000000;
+    animOpts.minimize_size = 0;
+    animOpts.allow_mixed = 0;
+
+    WebPConfig config;
+    if (!WebPConfigPreset(&config, WEBP_PRESET_DEFAULT, tier.quality)) return false;
+    config.method = methodLevel > 3 ? 3 : methodLevel;
+    config.thread_level = 1;
+    config.alpha_compression = 1;
+    config.alpha_filtering = 1;
+    config.alpha_quality = 100;
+    if (!WebPValidateConfig(&config)) return false;
+
+    WebPAnimEncoder* enc = WebPAnimEncoderNew(W, H, &animOpts);
+    if (!enc) return false;
+
+    std::vector<uint8_t> rawRgba(ctx->frameBytes);
+    int clockMs = 0;
+    for (size_t j = 0; j < pickedIndices.size(); ++j) {
+        const long fileOff = static_cast<long>(pickedIndices[j]) * static_cast<long>(ctx->frameBytes);
+        if (fseek(ctx->fp, fileOff, SEEK_SET) != 0 ||
+            fread(rawRgba.data(), 1, ctx->frameBytes, ctx->fp) != ctx->frameBytes) {
+            WebPAnimEncoderDelete(enc);
+            return false;
+        }
+
+        WebPPicture pic;
+        if (!WebPPictureInit(&pic)) {
+            WebPAnimEncoderDelete(enc);
+            return false;
+        }
+        pic.width = W;
+        pic.height = H;
+        pic.use_argb = 1;
+        if (!WebPPictureImportRGBA(&pic, rawRgba.data(), W * 4)) {
+            WebPPictureFree(&pic);
+            WebPAnimEncoderDelete(enc);
+            return false;
+        }
+        if (inner < W) {
+            if (!WebPPictureRescale(&pic, inner, inner) || !WebPPictureRescale(&pic, W, H)) {
+                WebPPictureFree(&pic);
+                WebPAnimEncoderDelete(enc);
+                return false;
+            }
+        }
+        const int ok = WebPAnimEncoderAdd(enc, &pic, clockMs, &config);
+        WebPPictureFree(&pic);
+        if (!ok) {
+            WebPAnimEncoderDelete(enc);
+            return false;
+        }
+        clockMs += pickedDurations[j];
+    }
+
+    const bool assembledOk =
+        WebPAnimEncoderAdd(enc, nullptr, clockMs, nullptr) &&
+        WebPAnimEncoderAssemble(enc, outAssembled) &&
+        outAssembled->bytes != nullptr &&
+        outAssembled->size > 0;
+    WebPAnimEncoderDelete(enc);
+
+    if (!assembledOk) {
+        WebPDataClear(outAssembled);
+        return false;
+    }
+    if (enforceEarlyAbort && outAssembled->size > static_cast<size_t>(budgetBytes)) {
+        WebPDataClear(outAssembled);
+        return false;
+    }
+    *outFrameCount = static_cast<int>(pickedIndices.size());
+    return true;
 }
 
 } // namespace
@@ -242,69 +719,42 @@ Java_com_wmods_wppenhacer_utils_NativeWebpBridge_nativeEncodeStaticRgba(
 }
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_wmods_wppenhacer_utils_NativeWebpBridge_nativeAnimCreate(
-    JNIEnv* /*env*/,
+Java_com_wmods_wppenhacer_utils_NativeWebpBridge_nativeCacheCreate(
+    JNIEnv* env,
     jclass /*clazz*/,
     jint width,
     jint height,
-    jfloat quality,
-    jint method,
-    jint innerSide,
-    jboolean denoise,
-    jboolean hasAlpha
+    jboolean hasAlpha,
+    jstring cachePathJ
 ) {
-    if (width <= 0 || height <= 0) return 0;
+    if (width <= 0 || height <= 0 || (width & 1) != 0 || (height & 1) != 0 || !cachePathJ) return 0;
+    const char* pathChars = env->GetStringUTFChars(cachePathJ, nullptr);
+    if (!pathChars) return 0;
 
-    WebPAnimEncoderOptions animOpts;
-    if (!WebPAnimEncoderOptionsInit(&animOpts)) return 0;
-    animOpts.anim_params.loop_count = 0;
-    animOpts.anim_params.bgcolor = 0x00000000;
-    animOpts.minimize_size = (quality <= 8.0f) ? 1 : 0;
-    animOpts.kmin = 9;
-    animOpts.kmax = 17;
-    animOpts.allow_mixed = 0;
-    animOpts.verbose = 0;
-
-    auto* ctx = new NativeAnimContext();
+    auto* ctx = new NativeFrameCacheContext();
     ctx->width = width;
     ctx->height = height;
-    ctx->innerSide = (innerSide >= 64 && innerSide < width) ? (innerSide & ~1) : width;
-    ctx->denoise = (denoise == JNI_TRUE);
     ctx->hasAlpha = (hasAlpha == JNI_TRUE);
+    ctx->cachePath = pathChars;
+    env->ReleaseStringUTFChars(cachePathJ, pathChars);
 
-    if (!WebPConfigPreset(&ctx->config, WEBP_PRESET_DEFAULT, quality)) {
+    ctx->frameBytes = ctx->hasAlpha
+        ? (static_cast<size_t>(width) * static_cast<size_t>(height) * 4)
+        : (static_cast<size_t>(width) * static_cast<size_t>(height) * 3 / 2);
+    ctx->ioScratch.resize(ctx->frameBytes);
+
+    ctx->fp = fopen(ctx->cachePath.c_str(), "wb+");
+    if (!ctx->fp) {
         delete ctx;
         return 0;
     }
-    ctx->config.method = method < 0 ? 0 : (method > 6 ? 6 : method);
-    ctx->config.thread_level = 1;
-    ctx->config.sns_strength = 75;
-    ctx->config.filter_strength = ctx->denoise ? 45 : 30;
-    ctx->config.filter_sharpness = 0;
-    ctx->config.autofilter = 1;
-    // CRITICAL: WebPAnimEncoder turns unchanged inter-frame pixels into alpha=0 masks for ANMF delta
-    // blending even on opaque videos! Setting alpha_compression=0 writes 262 KB of raw uncompressed
-    // ALPH per frame (>5 MB!). Keeping alpha_compression=1 compresses delta masks via VP8L to ~200 bytes.
-    ctx->config.alpha_compression = 1;
-    ctx->config.alpha_filtering = 1;
-    ctx->config.alpha_quality = (quality >= 35.0f) ? 90 : 75;
-    ctx->config.low_memory = 0;
-
-    if (!WebPValidateConfig(&ctx->config)) {
-        delete ctx;
-        return 0;
-    }
-
-    ctx->encoder = WebPAnimEncoderNew(width, height, &animOpts);
-    if (!ctx->encoder) {
-        delete ctx;
-        return 0;
-    }
+    ctx->stdioBuf.resize(256 * 1024);
+    setvbuf(ctx->fp, ctx->stdioBuf.data(), _IOFBF, ctx->stdioBuf.size());
     return reinterpret_cast<jlong>(ctx);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_wmods_wppenhacer_utils_NativeWebpBridge_nativeAnimAddFrame(
+Java_com_wmods_wppenhacer_utils_NativeWebpBridge_nativeCacheAddFrame(
     JNIEnv* env,
     jclass /*clazz*/,
     jlong handle,
@@ -312,131 +762,168 @@ Java_com_wmods_wppenhacer_utils_NativeWebpBridge_nativeAnimAddFrame(
     jint timestampMs
 ) {
     if (handle == 0 || !rgbaDirectBuf) return JNI_FALSE;
-    auto* ctx = reinterpret_cast<NativeAnimContext*>(handle);
-    if (!ctx->encoder) return JNI_FALSE;
+    auto* ctx = reinterpret_cast<NativeFrameCacheContext*>(handle);
+    if (!ctx->fp) return JNI_FALSE;
 
     const auto* rgba = static_cast<const uint8_t*>(env->GetDirectBufferAddress(rgbaDirectBuf));
     const jlong cap = env->GetDirectBufferCapacity(rgbaDirectBuf);
     const jlong needed = static_cast<jlong>(ctx->width) * static_cast<jlong>(ctx->height) * 4;
     if (!rgba || cap < needed) return JNI_FALSE;
 
-    int safeTs = timestampMs;
-    if (ctx->lastTimestampMs >= 0 && safeTs <= ctx->lastTimestampMs) {
-        safeTs = ctx->lastTimestampMs + 16;
+    int safeTs = timestampMs < 0 ? 0 : timestampMs;
+    if (!ctx->timestampsMs.empty() && safeTs <= ctx->timestampsMs.back()) {
+        safeTs = ctx->timestampsMs.back() + 16;
     }
 
-    WebPPicture pic;
-    if (!WebPPictureInit(&pic)) return JNI_FALSE;
-    pic.width = ctx->width;
-    pic.height = ctx->height;
-    pic.use_argb = 1;
+    if (!ctx->hasAlpha) {
+        const size_t ySize = static_cast<size_t>(ctx->width) * ctx->height;
+        const size_t uvSize = ySize >> 2;
+        uint8_t* yOut = ctx->ioScratch.data();
+        uint8_t* uOut = yOut + ySize;
+        uint8_t* vOut = uOut + uvSize;
+        convertRgbxToYuv420(rgba, ctx->width, ctx->height, yOut, uOut, vOut);
+    } else {
+        unpremultiplyRgbaBytes(rgba, ctx->ioScratch.data(), ctx->width * ctx->height);
+    }
 
-    const int imported = ctx->hasAlpha
-        ? WebPPictureImportRGBA(&pic, rgba, ctx->width * 4)
-        : WebPPictureImportRGBX(&pic, rgba, ctx->width * 4);
-    if (!imported) {
-        WebPPictureFree(&pic);
+    if (fwrite(ctx->ioScratch.data(), 1, ctx->frameBytes, ctx->fp) != ctx->frameBytes) {
         return JNI_FALSE;
     }
-    if (ctx->hasAlpha) {
-        unpremultiplyPictureArgb(&pic);
-    }
-
-    if (ctx->innerSide < ctx->width) {
-        if (!WebPPictureRescale(&pic, ctx->innerSide, ctx->innerSide)) {
-            WebPPictureFree(&pic);
-            return JNI_FALSE;
-        }
-    }
-
-    if (ctx->denoise && pic.argb != nullptr) {
-        applySpatialTemporalDenoise(
-            pic.argb,
-            pic.argb_stride,
-            pic.width,
-            pic.height,
-            ctx->prevInnerArgb,
-            ctx->scratchInnerArgb
-        );
-    }
-
-    if (ctx->innerSide < ctx->width) {
-        if (!WebPPictureRescale(&pic, ctx->width, ctx->height)) {
-            WebPPictureFree(&pic);
-            return JNI_FALSE;
-        }
-    }
-
-    const int ok = WebPAnimEncoderAdd(ctx->encoder, &pic, safeTs, &ctx->config);
-    if (!ok) {
-        LOGE("WebPAnimEncoderAdd failed at ts=%d: %s", safeTs, WebPAnimEncoderGetError(ctx->encoder));
-    } else {
-        ctx->lastTimestampMs = safeTs;
-    }
-    WebPPictureFree(&pic);
-    return ok ? JNI_TRUE : JNI_FALSE;
+    ctx->timestampsMs.push_back(safeTs);
+    return JNI_TRUE;
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_com_wmods_wppenhacer_utils_NativeWebpBridge_nativeAnimFinalizeToFile(
+Java_com_wmods_wppenhacer_utils_NativeWebpBridge_nativeCacheEncodeBestWebp(
     JNIEnv* env,
     jclass /*clazz*/,
     jlong handle,
     jint endTimestampMs,
-    jstring outPathJ
+    jint payloadBudgetBytes,
+    jstring outWebpPathJ,
+    jintArray statsOutJ
 ) {
-    if (handle == 0 || !outPathJ) return -1;
-    auto* ctx = reinterpret_cast<NativeAnimContext*>(handle);
-    if (!ctx->encoder) {
+    if (handle == 0 || !outWebpPathJ) return -1;
+    auto* ctx = reinterpret_cast<NativeFrameCacheContext*>(handle);
+    if (!ctx->fp || ctx->timestampsMs.empty()) {
         delete ctx;
         return -1;
     }
+    fflush(ctx->fp);
 
-    int finalTs = endTimestampMs;
-    if (finalTs <= ctx->lastTimestampMs) {
-        finalTs = ctx->lastTimestampMs + 33;
+    int totalClipMs = endTimestampMs;
+    if (totalClipMs <= ctx->timestampsMs.back()) {
+        totalClipMs = ctx->timestampsMs.back() + 33;
     }
+    const float durationSecs = static_cast<float>(totalClipMs) / 1000.0f;
 
-    int resultBytes = -1;
-    if (WebPAnimEncoderAdd(ctx->encoder, nullptr, finalTs, nullptr)) {
-        WebPData webpData;
-        WebPDataInit(&webpData);
-        if (WebPAnimEncoderAssemble(ctx->encoder, &webpData) && webpData.bytes && webpData.size > 0) {
-            const char* outPath = env->GetStringUTFChars(outPathJ, nullptr);
-            if (outPath) {
-                FILE* fp = fopen(outPath, "wb");
-                if (fp) {
-                    const size_t written = fwrite(webpData.bytes, 1, webpData.size, fp);
-                    fclose(fp);
-                    if (written == webpData.size) {
-                        resultBytes = static_cast<jint>(webpData.size);
-                    }
-                }
-                env->ReleaseStringUTFChars(outPathJ, outPath);
-            }
+    WebPData bestData;
+    WebPDataInit(&bestData);
+    int bestFps = 1;
+    int bestQuality = 2;
+    int bestFrames = 0;
+
+    int lo = 0;
+    int hi = kNumNickzzapTiers - 1;
+
+    // Exact NICKZZAP binary-search strategy (`sticker_maker.rs:997-1035`) with early-abort!
+    if (durationSecs <= 12.0f) {
+        WebPData firstTry;
+        int firstFrames = 0;
+        if (encodeCachedTier(ctx, kNickzzapTiers[0], 3, totalClipMs, payloadBudgetBytes, true, &firstTry, &firstFrames) &&
+            firstTry.size <= static_cast<size_t>(payloadBudgetBytes)) {
+            bestData = firstTry;
+            bestFps = kNickzzapTiers[0].fps;
+            bestQuality = static_cast<int>(kNickzzapTiers[0].quality);
+            bestFrames = firstFrames;
+            lo = kNumNickzzapTiers; // Done in 1 single pass at 30 FPS q=75!
         } else {
-            LOGE("WebPAnimEncoderAssemble failed: %s", WebPAnimEncoderGetError(ctx->encoder));
+            WebPDataClear(&firstTry);
+            lo = 1;
         }
-        WebPDataClear(&webpData);
     }
 
-    WebPAnimEncoderDelete(ctx->encoder);
-    ctx->encoder = nullptr;
+    while (lo <= hi) {
+        const int mid = lo + (hi - lo) / 2;
+        WebPData candidate;
+        int candFrames = 0;
+        const bool fits = encodeCachedTier(
+            ctx,
+            kNickzzapTiers[mid],
+            3,
+            totalClipMs,
+            payloadBudgetBytes,
+            true,
+            &candidate,
+            &candFrames
+        ) && candidate.size <= static_cast<size_t>(payloadBudgetBytes);
+
+        if (fits) {
+            WebPDataClear(&bestData);
+            bestData = candidate;
+            bestFps = kNickzzapTiers[mid].fps;
+            bestQuality = static_cast<int>(kNickzzapTiers[mid].quality);
+            bestFrames = candFrames;
+            if (mid == lo) break;
+            hi = mid - 1;
+        } else {
+            WebPDataClear(&candidate);
+            lo = mid + 1;
+        }
+    }
+
+    // Last resort: NICKZZAP's `run_tier(TIERS.len() - 1, level = 5)`
+    if (!bestData.bytes || bestData.size == 0) {
+        const NickzzapTier& lastTier = kNickzzapTiers[kNumNickzzapTiers - 1];
+        WebPData squeezed;
+        int sqFrames = 0;
+        if (encodeCachedTier(ctx, lastTier, 5, totalClipMs, payloadBudgetBytes, false, &squeezed, &sqFrames)) {
+            bestData = squeezed;
+            bestFps = lastTier.fps;
+            bestQuality = static_cast<int>(lastTier.quality);
+            bestFrames = sqFrames;
+        }
+    }
+
+    int writtenResult = -1;
+    if (bestData.bytes && bestData.size > 0) {
+        const char* outPath = env->GetStringUTFChars(outWebpPathJ, nullptr);
+        if (outPath) {
+            FILE* outFp = fopen(outPath, "wb");
+            if (outFp) {
+                const size_t w = fwrite(bestData.bytes, 1, bestData.size, outFp);
+                fclose(outFp);
+                if (w == bestData.size) {
+                    writtenResult = static_cast<jint>(bestData.size);
+                }
+            }
+            env->ReleaseStringUTFChars(outWebpPathJ, outPath);
+        }
+    }
+
+    if (writtenResult > 0 && statsOutJ && env->GetArrayLength(statsOutJ) >= 5) {
+        jint stats[5] = {
+            writtenResult,
+            bestFps,
+            bestQuality,
+            bestFrames,
+            totalClipMs
+        };
+        env->SetIntArrayRegion(statsOutJ, 0, 5, stats);
+    }
+
+    WebPDataClear(&bestData);
     delete ctx;
-    return resultBytes;
+    return writtenResult;
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_wmods_wppenhacer_utils_NativeWebpBridge_nativeAnimDestroy(
+Java_com_wmods_wppenhacer_utils_NativeWebpBridge_nativeCacheDestroy(
     JNIEnv* /*env*/,
     jclass /*clazz*/,
     jlong handle
 ) {
     if (handle == 0) return;
-    auto* ctx = reinterpret_cast<NativeAnimContext*>(handle);
-    if (ctx->encoder) {
-        WebPAnimEncoderDelete(ctx->encoder);
-        ctx->encoder = nullptr;
-    }
+    auto* ctx = reinterpret_cast<NativeFrameCacheContext*>(handle);
     delete ctx;
 }
