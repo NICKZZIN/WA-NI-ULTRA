@@ -5,7 +5,9 @@ import android.content.SharedPreferences
 import android.view.View
 import android.view.ViewGroup
 import android.widget.AbsListView
+import android.widget.ListView
 import com.highcapable.kavaref.KavaRef.Companion.resolve
+import com.highcapable.yukihookapi.extension.kavaref.hook
 import com.highcapable.yukihookapi.extension.kavaref.hookAll
 import com.wmods.wppenhacer.xposed.core.Feature
 import com.wmods.wppenhacer.xposed.core.ViewHookDispatcher
@@ -14,69 +16,200 @@ import com.wmods.wppenhacer.xposed.core.devkit.Unobfuscator
 import com.wmods.wppenhacer.xposed.utils.ReflectionUtils
 import com.wmods.wppenhacer.xposed.utils.Utils
 import com.wmods.wppenhacer.xposed.utils.collapseAndHide
+import org.luckypray.dexkit.query.enums.StringMatchType
+import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.util.Collections
 import java.util.WeakHashMap
 
 class HideChat(loader: ClassLoader, preferences: SharedPreferences) : Feature(loader, preferences) {
 
-    private val collapsedArchiveViews = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
-
     override fun doHook() {
         if (xprefs.getString("typearchive", "0") == "0") return
 
         val loadArchiveChatClass = Unobfuscator.loadArchiveChatClass(classLoader)
-        val viewField = ReflectionUtils.getFieldByType(loadArchiveChatClass, View::class.java)
-            ?: ReflectionUtils.getFieldByExtendType(loadArchiveChatClass, View::class.java)
-            ?: return
-        viewField.isAccessible = true
+        val archivePreviewClass = runCatching {
+            Unobfuscator.findFirstClassUsingStrings(
+                classLoader,
+                StringMatchType.Contains,
+                "archive/Unsupported mode in ArchivePreviewView:"
+            )
+        }.getOrNull()
+
+        val allViewFields = ReflectionUtils.findAllFieldsUsingFilter(loadArchiveChatClass) { f ->
+            !Modifier.isStatic(f.modifiers) && View::class.java.isAssignableFrom(f.type)
+        }.onEach { it.isAccessible = true }
 
         val visibilityMask = 0x0000000C
         ViewHookDispatcher.onSetFlags(this) { view, flags, mask ->
             if ((mask and visibilityMask) == 0) return@onSetFlags flags
-            if (!collapsedArchiveViews.containsKey(view)) return@onSetFlags flags
+            if (!isArchivedRowView(view, archivePreviewClass)) return@onSetFlags flags
+            view.post { collapseArchiveAndWrapper(view) }
             (flags and visibilityMask.inv()) or View.GONE
         }
 
         ViewHookDispatcher.onAttachedToWindow(this) { view ->
-            if (collapsedArchiveViews.containsKey(view)) {
-                collapseArchiveHeaderView(view)
+            if (isArchivedRowView(view, archivePreviewClass)) {
+                collapseArchiveAndWrapper(view)
+            }
+        }
+
+        fun neutralizeControllerInstance(controller: Any?) {
+            if (controller == null) return
+            if (controller is View) {
+                collapsedArchiveViews[controller] = true
+                collapseArchiveAndWrapper(controller)
+            }
+            for (vf in allViewFields) {
+                val existingView = runCatching { vf.get(controller) as? View }.getOrNull()
+                val ctx = existingView?.context ?: WppCore.getCurrentActivity() ?: Utils.application
+                if (vf.type.isAssignableFrom(HideView::class.java)) {
+                    if (existingView !is HideView) {
+                        existingView?.let {
+                            collapsedArchiveViews[it] = true
+                            collapseArchiveAndWrapper(it)
+                        }
+                        val hideView = HideView(ctx)
+                        collapsedArchiveViews[hideView] = true
+                        runCatching { vf.set(controller, hideView) }
+                    }
+                } else if (existingView != null) {
+                    collapsedArchiveViews[existingView] = true
+                    collapseArchiveAndWrapper(existingView)
+                }
             }
         }
 
         loadArchiveChatClass.resolve().constructor { }.hookAll {
             after {
-                val existingView = runCatching { viewField.get(instance) as? View }.getOrNull()
-                val ctx = existingView?.context ?: WppCore.getCurrentActivity() ?: Utils.application
-                if (viewField.type.isAssignableFrom(HideView::class.java)) {
-                    existingView?.let { collapseArchiveHeaderView(it) }
-                    val hideView = HideView(ctx)
-                    collapsedArchiveViews[hideView] = true
-                    viewField.set(instance, hideView)
-                } else if (existingView != null) {
-                    collapsedArchiveViews[existingView] = true
-                    collapseArchiveHeaderView(existingView)
+                neutralizeControllerInstance(instanceOrNull)
+            }
+        }
+
+        loadArchiveChatClass.declaredMethods
+            .filter { !Modifier.isStatic(it.modifiers) && !Modifier.isAbstract(it.modifiers) }
+            .forEach { m ->
+                runCatching {
+                    m.hook {
+                        after {
+                            neutralizeControllerInstance(instanceOrNull)
+                        }
+                    }
+                }
+            }
+
+        // Block HeaderFooterRecyclerViewAdapter from ever adding the Archived Chats header slot!
+        runCatching {
+            Unobfuscator.loadViewAddSearchBarMethod(classLoader).hook {
+                before {
+                    val arg0 = args.firstOrNull() ?: return@before
+                    if (loadArchiveChatClass.isInstance(arg0) || isArchivedRowView(arg0 as? View, archivePreviewClass)) {
+                        result = null
+                        return@before
+                    }
+                    val extracted = extractHeaderViewCandidate(method as Method, arg0)
+                    if (extracted != null && containsArchivedViewRecursive(extracted, archivePreviewClass)) {
+                        collapsedArchiveViews[extracted] = true
+                        collapseArchiveAndWrapper(extracted)
+                        result = null
+                    }
+                }
+            }
+        }.onFailure { logDebug(it) }
+
+        // Also block ListView.addHeaderView if ConversationsFragment uses ListView headers
+        runCatching {
+            ListView::class.java.resolve().method {
+                name = "addHeaderView"
+                parameters(View::class.java, Any::class.java, Boolean::class.javaPrimitiveType!!)
+            }.hookAll {
+                before {
+                    val header = args.firstOrNull() as? View ?: return@before
+                    if (containsArchivedViewRecursive(header, archivePreviewClass)) {
+                        collapsedArchiveViews[header] = true
+                        collapseArchiveAndWrapper(header)
+                        result = null
+                    }
+                }
+            }
+        }.onFailure { logDebug(it) }
+    }
+
+    private fun extractHeaderViewCandidate(method: Method, arg0: Any): View? {
+        if (arg0 is View) return arg0
+        return runCatching {
+            for (f in arg0.javaClass.declaredFields) {
+                if (View::class.java.isAssignableFrom(f.type)) {
+                    f.isAccessible = true
+                    val v = f.get(arg0) as? View
+                    if (v != null) return@runCatching v
+                }
+            }
+            val paramType = method.parameterTypes.firstOrNull() ?: return@runCatching null
+            val getter = ReflectionUtils.findMethodUsingFilterIfExists(paramType) { m ->
+                m.returnType == View::class.java && m.parameterCount <= 1
+            } ?: return@runCatching null
+            getter.isAccessible = true
+            if (getter.parameterCount == 0) {
+                getter.invoke(arg0) as? View
+            } else {
+                val act = WppCore.getCurrentActivity() ?: return@runCatching null
+                getter.invoke(arg0, act) as? View
+            }
+        }.getOrNull()
+    }
+
+    private fun isArchivedRowView(view: View?, archivePreviewClass: Class<*>?): Boolean {
+        if (view == null) return false
+        if (view is HideView || collapsedArchiveViews.containsKey(view)) return true
+        if (archivePreviewClass != null && archivePreviewClass.isInstance(view)) {
+            val act = Utils.getActivity(view.context)
+            if (act == null || !act.javaClass.name.contains("ArchivedConversations", ignoreCase = true)) {
+                collapsedArchiveViews[view] = true
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun containsArchivedViewRecursive(view: View?, archivePreviewClass: Class<*>?): Boolean {
+        if (view == null) return false
+        if (isArchivedRowView(view, archivePreviewClass)) return true
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                if (containsArchivedViewRecursive(view.getChildAt(i), archivePreviewClass)) {
+                    return true
                 }
             }
         }
+        return false
     }
 
-    private fun collapseArchiveHeaderView(view: View) {
+    private fun collapseArchiveAndWrapper(view: View) {
         view.collapseAndHide()
-        val p = view.parent as? ViewGroup
-        if (p != null && p !is AbsListView && p.childCount == 1) {
-            p.setPadding(0, 0, 0, 0)
-            p.minimumHeight = 0
-            p.layoutParams?.let { lp ->
-                if (lp.height != 0) {
-                    lp.height = 0
-                    p.layoutParams = lp
-                }
+        var curParent = view.parent as? ViewGroup
+        var depth = 0
+        while (curParent != null && depth < 3) {
+            val pName = curParent.javaClass.name
+            if (curParent is AbsListView || pName.contains("RecyclerView")) break
+            if (curParent.childCount == 1) {
+                collapsedArchiveViews[curParent] = true
+                curParent.collapseAndHide()
+                curParent = curParent.parent as? ViewGroup
+                depth++
+            } else {
+                break
             }
         }
     }
 
     override fun getPluginName(): String {
         return "Hide Chats"
+    }
+
+    companion object {
+        val collapsedArchiveViews: MutableMap<View, Boolean> =
+            Collections.synchronizedMap(WeakHashMap<View, Boolean>())
     }
 
     class HideView(context: Context) : View(context) {
@@ -100,10 +233,18 @@ class HideChat(loader: ClassLoader, preferences: SharedPreferences) : Feature(lo
         override fun onAttachedToWindow() {
             super.onAttachedToWindow()
             collapseAndHide()
-            val p = parent as? ViewGroup
-            if (p != null && p !is AbsListView && p.childCount == 1) {
-                p.setPadding(0, 0, 0, 0)
-                p.minimumHeight = 0
+            var p = parent as? ViewGroup
+            var hops = 0
+            while (p != null && hops < 2) {
+                if (p is AbsListView || p.javaClass.name.contains("RecyclerView")) break
+                if (p.childCount == 1) {
+                    collapsedArchiveViews[p] = true
+                    p.collapseAndHide()
+                    p = p.parent as? ViewGroup
+                    hops++
+                } else {
+                    break
+                }
             }
         }
     }

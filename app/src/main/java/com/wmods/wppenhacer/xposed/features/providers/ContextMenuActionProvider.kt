@@ -669,14 +669,14 @@ class ContextMenuActionProvider(
         }
         when (obj) {
             is List<*> -> {
-                if (obj.isEmpty() || obj.size > 120) return
+                if (obj.isEmpty() || obj.size > 160) return
                 val wrapped = wrapElementsAsFMessages(obj)
                 if (isCoherentAlbumOrSelection(wrapped)) {
                     wrapped.forEach { putFMessage(out, it) }
                 }
             }
             is Array<*> -> {
-                if (obj.isEmpty() || obj.size > 120) return
+                if (obj.isEmpty() || obj.size > 160) return
                 val wrapped = wrapElementsAsFMessages(obj.asList())
                 if (isCoherentAlbumOrSelection(wrapped)) {
                     wrapped.forEach { putFMessage(out, it) }
@@ -698,8 +698,8 @@ class ContextMenuActionProvider(
     }
 
     /**
-     * Strictly accepts either a single message (`size == 1`) or an actual WhatsApp Album bubble (`size >= 4`)
-     * from the exact same chat, sender, and simultaneous send batch (`<= 3s` span), rejecting chat message caches!
+     * Strictly accepts either a single message (`size == 1`) or an actual WhatsApp Album bubble (`size >= 4`,
+     * up to 100+ items) from the exact same chat and sender, rejecting chat-wide message caches!
      */
     private fun isCoherentAlbumOrSelection(items: List<FMessageWpp>): Boolean {
         if (items.isEmpty()) return false
@@ -709,8 +709,7 @@ class ContextMenuActionProvider(
         val firstKey = runCatching { items.first().key }.getOrNull() ?: return false
         val firstChat = runCatching { firstKey.remoteJid.userRawString }.getOrNull()
         val firstFromMe = firstKey.isFromMe
-        var minTs = Long.MAX_VALUE
-        var maxTs = Long.MIN_VALUE
+        val timestamps = ArrayList<Long>(items.size)
 
         for (fm in items) {
             val k = runCatching { fm.key }.getOrNull() ?: return false
@@ -721,12 +720,19 @@ class ContextMenuActionProvider(
             if (mType !in setOf(1, 3, 13) && !fm.isMediaFile) return false
             val ts = fm.timeStamp
             if (ts > 0L) {
-                if (ts < minTs) minTs = ts
-                if (ts > maxTs) maxTs = ts
+                timestamps.add(ts)
             }
         }
-        if (minTs <= maxTs && (maxTs - minTs) > 3_500L) {
-            return false
+        if (timestamps.size >= 2) {
+            timestamps.sort()
+            if ((timestamps.last() - timestamps.first()) > 600_000L) {
+                return false
+            }
+            for (i in 1 until timestamps.size) {
+                if ((timestamps[i] - timestamps[i - 1]) > 30_000L) {
+                    return false
+                }
+            }
         }
         return true
     }

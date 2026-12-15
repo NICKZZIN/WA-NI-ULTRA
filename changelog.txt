@@ -1,12 +1,13 @@
-[WA-NI-ULTRA 1.9.0]
+[WA-NI-ULTRA 1.9.1]
 
-[E2E DECRYPTION & SELF-CHAT FIX — NO MORE "AGUARDANDO MENSAGEM"]
-* Fixed `"Aguardando mensagem. Essa ação pode levar alguns instantes"` bubbles appearing alongside sent stickers:
-  - Fixed a Signal Double-Ratchet fanout bug in Baileys 7 (`getUSyncDevices` & `relayMessage`) where sending in Self-Chat (`[senderIdentity, jid]`) enumerated and encrypted the primary phone device (`:0`) **twice in the same stanza** (and could target own companion LID when `:device` was omitted), advancing the Signal chain key out of sync and producing a ghost undecryptable bubble next to the delivered sticker
-  - Added persistent + in-memory outbound E2E Retry Store (`sent_retry_cache.json` + `getMessage` in `makeWASocket`) preserving full `StickerMessage` + `SOUND_STICKER_BYTES` (`134 -> 1 -> 26 -> 26` audio wrapper) across hibernation so `<receipt type="retry">` requests from any device are re-encrypted and fulfilled in `< 1s`
+[HOME SCREEN HIDDEN HEADER COLLAPSE FIX]
+* Eliminated the empty `~56 dp` row gap left behind on the Home Screen when hiding **Conversas arquivadas** (`typearchive`) or **Conversas trancadas** (or both):
+  - Intercepted `HeaderFooterRecyclerViewAdapter/addHeaderViewItemIfNeeded` and `ListView.addHeaderView` in `HideChat.kt` so the Archived Chats header slot is never inserted into the Home list when hidden, and neutralized all `View`-assignable fields across `ArchiveHeaderController` & `ArchivePreviewView`
+  - Added `collapseHiddenHomeHeaders()` in `Others.kt` covering both `HeaderFooterRecyclerViewAdapter` (`onBindViewHolder` `ViewHolder.itemView` wrapper zeroing + dynamic restore) and `HeaderViewListAdapter` (`0×0` `onMeasure` header view in `ListView`) so any visually hidden Home header (`Locked Chats`, `Archived Chats`, or empty swipe-to-reveal containers) occupies `0 px`
 
-[HOME SCREEN HEADER GAP FIX]
-* Eliminated the leftover empty space below the Search Bar when hiding Locked Chats, Archived Chats, or Home Filter Chips on WhatsApp `2.26.46+ / 2.26.47.xx / 2.26.48.xx`:
-  - Updated `Unobfuscator.loadFilterDimenId`, `loadConversationsHeightMethod`, and `loadConversationsUpdateLayoutMethod` to traverse the `ConversationsFragment` -> `ConversationsFragmentKt` superclass hierarchy
-  - Updated `Others.disableHomeFilters()` to collapse `ConversationsSwipeToRevealHeaderView` padding/height to `0px` whenever all child rows (Filter Chips + Locked Chats) are hidden, while dynamically restoring height if Locked Chats is unhidden
-  - Hardened `HideChat.kt` (`Ocultar conversas arquivadas`) with `0×0` `onMeasure`, `AbsListView.LayoutParams(0, 0)`, `View` subclass field support, and wrapper collapse
+[100+ MEDIA ALBUMS, REACTIONS & SMART MIXED-MEDIA REDIRECT]
+* Fixed full `100+` item WhatsApp Media Album processing (`MAX_ALBUM_ITEMS = 150`):
+  - Fixed `queryAssociatedAlbumRows` to always include `parent_message_row_id` itself when WhatsApp links Item #1 as the parent of Items `#2..#100` (fixing the skipped 1st album item)
+  - Fixed consecutive timestamp/row windowing in `expandAlbumCluster` & `ContextMenuActionProvider` (`±350` rows, dynamic insertion growth wait on outgoing captioned albums, and lazy per-item file/CDN resolution so items `#7..#100` are never dropped upfront while WhatsApp is still transcoding/downloading)
+  - Fixed Album progress reactions (`⏳` › `2️⃣`..`🔟` › `⏳` › `🔊`/`✅`) by resolving the true `parent_message_row_id` Album bubble anchor, refreshing the live `FMessage` on each reaction update, deduplicating consecutive `"⏳"` reactions, and isolating per-item errors
+  - Added automatic fallback in `/figsom` (`/ss` & `Fig. c/ Som`): videos without audio automatically become silent animated stickers, and photos inside mixed albums automatically become static 512×512 stickers

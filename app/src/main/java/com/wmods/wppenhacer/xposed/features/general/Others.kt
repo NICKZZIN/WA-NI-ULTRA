@@ -1,5 +1,6 @@
 package com.wmods.wppenhacer.xposed.features.general
 
+import android.content.Context
 import android.content.SharedPreferences
 import android.os.BaseBundle
 import android.os.Message
@@ -9,6 +10,10 @@ import android.view.Menu
 import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewStub
+import android.widget.AbsListView
+import android.widget.HeaderViewListAdapter
+import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.view.isVisible
@@ -28,6 +33,7 @@ import com.wmods.wppenhacer.xposed.core.devkit.Unobfuscator
 import com.wmods.wppenhacer.xposed.features.general.PropsHook.Companion.booleans
 import com.wmods.wppenhacer.xposed.features.general.PropsHook.Companion.integers
 import com.wmods.wppenhacer.xposed.features.listeners.ConversationItemListener
+import com.wmods.wppenhacer.xposed.features.privacy.HideChat
 import com.wmods.wppenhacer.xposed.utils.AnimationUtil
 import com.wmods.wppenhacer.xposed.utils.AudioOpusConverter
 import com.wmods.wppenhacer.xposed.utils.ReflectionUtils
@@ -289,11 +295,295 @@ class Others(loader: ClassLoader, preferences: SharedPreferences) : Feature(load
         if (!filterSeen) {
             disableHomeFilters()
         }
+        collapseHiddenHomeHeaders()
 
         if (xprefs.getBoolean("disable_swipe_up_in_group", false)) {
             disableSwipeUpInGroup()
         }
 
+    }
+
+    private fun collapseHiddenHomeHeaders() {
+        val trackedHomeHeaders = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
+        val savedHeaderBounds = Collections.synchronizedMap(WeakHashMap<View, IntArray>())
+        val collapsedByUs = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
+        val zeroListHeadersByContext = Collections.synchronizedMap(WeakHashMap<Context, View>())
+
+        fun obtainZeroHeightListHeader(ctx: Context): View {
+            return zeroListHeadersByContext.getOrPut(ctx) {
+                object : View(ctx) {
+                    init {
+                        super.setVisibility(GONE)
+                        minimumWidth = 0
+                        minimumHeight = 0
+                        setPadding(0, 0, 0, 0)
+                        layoutParams = AbsListView.LayoutParams(0, 0)
+                    }
+
+                    override fun setVisibility(visibility: Int) {
+                        super.setVisibility(GONE)
+                    }
+
+                    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                        setMeasuredDimension(0, 0)
+                    }
+                }
+            }
+        }
+
+        fun hasAnyVisibleLeafContent(v: View?): Boolean {
+            if (v == null) return false
+            if (v is HideChat.HideView || HideChat.collapsedArchiveViews.containsKey(v) || hiddenHomeFilterViews.containsKey(v)) {
+                return false
+            }
+            if (v.visibility != View.VISIBLE && !collapsedByUs.containsKey(v)) return false
+            if (v.javaClass.name.contains("IGStatus")) return true
+            if (v.tag == "wae_filters") return true
+            if (v !is ViewGroup) {
+                return v.visibility == View.VISIBLE && v !is ViewStub
+            }
+            for (i in 0 until v.childCount) {
+                val child = v.getChildAt(i) ?: continue
+                if (hasAnyVisibleLeafContent(child)) return true
+            }
+            return false
+        }
+
+        fun collapseSingleHeaderBox(box: View, hideVisibilityToo: Boolean) {
+            if (!savedHeaderBounds.containsKey(box)) {
+                val lp = box.layoutParams
+                val mlp = lp as? ViewGroup.MarginLayoutParams
+                savedHeaderBounds[box] = intArrayOf(
+                    lp?.width ?: ViewGroup.LayoutParams.MATCH_PARENT,
+                    lp?.height ?: ViewGroup.LayoutParams.WRAP_CONTENT,
+                    mlp?.leftMargin ?: 0,
+                    mlp?.topMargin ?: 0,
+                    mlp?.rightMargin ?: 0,
+                    mlp?.bottomMargin ?: 0,
+                    box.minimumHeight,
+                    box.paddingLeft,
+                    box.paddingTop,
+                    box.paddingRight,
+                    box.paddingBottom
+                )
+            }
+            if (hideVisibilityToo && box.visibility == View.VISIBLE) {
+                collapsedByUs[box] = true
+                box.visibility = View.GONE
+            }
+            box.minimumHeight = 0
+            box.setPadding(0, 0, 0, 0)
+            box.layoutParams?.let { lp ->
+                var changed = false
+                if (lp.width != 0 || lp.height != 0) {
+                    lp.width = 0
+                    lp.height = 0
+                    changed = true
+                }
+                if (lp is ViewGroup.MarginLayoutParams &&
+                    (lp.topMargin != 0 || lp.bottomMargin != 0 || lp.leftMargin != 0 || lp.rightMargin != 0)
+                ) {
+                    lp.setMargins(0, 0, 0, 0)
+                    changed = true
+                }
+                if (changed) {
+                    box.layoutParams = lp
+                }
+            }
+        }
+
+        fun restoreSingleHeaderBox(box: View) {
+            if (collapsedByUs.remove(box) != null && box.visibility == View.GONE) {
+                box.visibility = View.VISIBLE
+            }
+            val saved = savedHeaderBounds[box] ?: return
+            box.minimumHeight = saved[6]
+            box.setPadding(saved[7], saved[8], saved[9], saved[10])
+            box.layoutParams?.let { lp ->
+                var changed = false
+                if ((lp.height == 0 && saved[1] != 0) || (lp.width == 0 && saved[0] != 0)) {
+                    lp.width = saved[0]
+                    lp.height = saved[1]
+                    changed = true
+                }
+                if (lp is ViewGroup.MarginLayoutParams) {
+                    if (lp.leftMargin != saved[2] || lp.topMargin != saved[3] ||
+                        lp.rightMargin != saved[4] || lp.bottomMargin != saved[5]
+                    ) {
+                        lp.setMargins(saved[2], saved[3], saved[4], saved[5])
+                        changed = true
+                    }
+                }
+                if (changed) {
+                    box.layoutParams = lp
+                }
+            }
+        }
+
+        fun syncTrackedHomeHeader(headerView: View) {
+            val isEmptyOrHidden = !hasAnyVisibleLeafContent(headerView)
+            if (isEmptyOrHidden) {
+                collapseSingleHeaderBox(headerView, hideVisibilityToo = headerView is ViewGroup)
+                val p = headerView.parent as? ViewGroup
+                if (p != null && p !is AbsListView && !p.javaClass.name.contains("RecyclerView") && p.childCount == 1) {
+                    trackedHomeHeaders[p] = true
+                    collapseSingleHeaderBox(p, hideVisibilityToo = true)
+                }
+            } else {
+                restoreSingleHeaderBox(headerView)
+                val p = headerView.parent as? ViewGroup
+                if (p != null && savedHeaderBounds.containsKey(p)) {
+                    restoreSingleHeaderBox(p)
+                }
+            }
+        }
+
+        fun findEnclosingTrackedHomeHeader(v: View?): View? {
+            var cur: Any? = v
+            var hops = 0
+            var topMatch: View? = null
+            while (cur is View && hops < 5) {
+                if (trackedHomeHeaders.containsKey(cur)) {
+                    topMatch = cur
+                }
+                val p = cur.parent
+                if (p is AbsListView || (p != null && p.javaClass.name.contains("RecyclerView"))) break
+                cur = p
+                hops++
+            }
+            return topMatch
+        }
+
+        // 1. Track all header views registered via HeaderFooterRecyclerViewAdapter (Home RecyclerView)
+        runCatching {
+            val addHeaderMethod = Unobfuscator.loadViewAddSearchBarMethod(classLoader)
+            addHeaderMethod.hook {
+                after {
+                    val arg0 = args.firstOrNull() ?: return@after
+                    val headerView: View? = if (arg0 is View) {
+                        arg0
+                    } else {
+                        runCatching {
+                            for (f in arg0.javaClass.declaredFields) {
+                                if (View::class.java.isAssignableFrom(f.type)) {
+                                    f.isAccessible = true
+                                    (f.get(arg0) as? View)?.let { return@runCatching it }
+                                }
+                            }
+                            null
+                        }.getOrNull()
+                    }
+                    if (headerView != null) {
+                        trackedHomeHeaders[headerView] = true
+                        syncTrackedHomeHeader(headerView)
+                    }
+                }
+            }
+
+            // Hook onBindViewHolder on HeaderFooterRecyclerViewAdapter so wrapper ViewHolder.itemView collapses to 0px too
+            val adapterCls = addHeaderMethod.declaringClass
+            generateSequence(adapterCls) { it.superclass }
+                .takeWhile { it != Any::class.java && !it.name.startsWith("java.") }
+                .flatMap { it.declaredMethods.asSequence() }
+                .filter { m ->
+                    !Modifier.isStatic(m.modifiers) &&
+                        !Modifier.isAbstract(m.modifiers) &&
+                        m.parameterCount == 2 &&
+                        m.parameterTypes[1] == Int::class.javaPrimitiveType &&
+                        m.returnType == Void.TYPE
+                }
+                .forEach { bindMethod ->
+                    runCatching {
+                        bindMethod.hook {
+                            after {
+                                val holder = args.firstOrNull() ?: return@after
+                                val itemView = extractViewHolderItemView(holder) ?: return@after
+                                val isHeaderHolder = trackedHomeHeaders.containsKey(itemView) ||
+                                    (itemView is ViewGroup && (0 until itemView.childCount).any {
+                                        val c = itemView.getChildAt(it)
+                                        c != null && (
+                                            trackedHomeHeaders.containsKey(c) ||
+                                                c is HideChat.HideView ||
+                                                HideChat.collapsedArchiveViews.containsKey(c)
+                                            )
+                                    })
+                                if (isHeaderHolder) {
+                                    trackedHomeHeaders[itemView] = true
+                                    syncTrackedHomeHeader(itemView)
+                                }
+                            }
+                        }
+                    }
+                }
+        }.onFailure { logDebug(it) }
+
+        // 2. Also handle ListView + HeaderViewListAdapter headers on HomeActivity (where ListView treats lp.height=0 as UNSPECIFIED!)
+        runCatching {
+            ListView::class.java.resolve().method {
+                name = "addHeaderView"
+                parameters(View::class.java, Any::class.java, Boolean::class.javaPrimitiveType!!)
+            }.hookAll {
+                before {
+                    val lv = instance as? View ?: return@before
+                    if (lv.javaClass.name.contains("conversation.ConversationListView")) return@before
+                    val header = args.firstOrNull() as? View ?: return@before
+                    trackedHomeHeaders[header] = true
+                }
+            }
+
+            HeaderViewListAdapter::class.java.resolve().method {
+                name = "getView"
+                parameters(Int::class.javaPrimitiveType!!, View::class.java, ViewGroup::class.java)
+            }.hookAll {
+                after {
+                    val parent = args.getOrNull(2) as? ViewGroup ?: return@after
+                    if (parent.javaClass.name.contains("conversation.ConversationListView")) return@after
+                    val adapter = instance as? HeaderViewListAdapter ?: return@after
+                    val pos = args.getOrNull(0) as? Int ?: return@after
+                    if (pos < adapter.headersCount) {
+                        val headerView = result as? View ?: return@after
+                        trackedHomeHeaders[headerView] = true
+                        if (!hasAnyVisibleLeafContent(headerView)) {
+                            result = obtainZeroHeightListHeader(headerView.context)
+                        }
+                    }
+                }
+            }
+        }.onFailure { logDebug(it) }
+
+        // 3. Dynamically re-sync whenever WhatsApp toggles visibility of Locked Chats / Archived Chats / Filters
+        val visibilityMask = 0x0000000C
+        ViewHookDispatcher.onAttachedToWindow(this) { view ->
+            findEnclosingTrackedHomeHeader(view)?.let { syncTrackedHomeHeader(it) }
+        }
+        ViewHookDispatcher.onSetFlags(this) { view, flags, mask ->
+            if ((mask and visibilityMask) != 0) {
+                val rootHeader = findEnclosingTrackedHomeHeader(view)
+                if (rootHeader != null) {
+                    rootHeader.post {
+                        syncTrackedHomeHeader(rootHeader)
+                        (rootHeader.parent as? View)?.requestLayout()
+                    }
+                }
+            }
+            flags
+        }
+    }
+
+    private fun extractViewHolderItemView(holder: Any): View? {
+        return runCatching {
+            var cls: Class<*>? = holder.javaClass
+            while (cls != null && cls != Any::class.java) {
+                for (f in cls.declaredFields) {
+                    if (f.type == View::class.java && Modifier.isFinal(f.modifiers) && !Modifier.isStatic(f.modifiers)) {
+                        f.isAccessible = true
+                        (f.get(holder) as? View)?.let { return@runCatching it }
+                    }
+                }
+                cls = cls.superclass
+            }
+            null
+        }.getOrNull()
     }
 
 
