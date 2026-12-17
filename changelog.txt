@@ -1,4 +1,4 @@
-[WA-NI-ULTRA 1.9.3]
+[WA-NI-ULTRA 1.9.4]
 
 [HOME HEADER 0x0 COLLAPSE & 2-3 ITEM ALBUM FIX]
 * Eliminated the residual empty `FrameLayout -> FrameLayout` header space below **Conversas trancadas** / **Conversas arquivadas** on the Home Screen:

@@ -689,12 +689,13 @@ class Others(loader: ClassLoader, preferences: SharedPreferences) : Feature(load
                 Int::class.javaPrimitiveType
             ).apply { isAccessible = true }
 
-            FrameLayout::class.java.resolve().method {
-                name = "onMeasure"
-                parameters(Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!)
-            }.hook {
+            FrameLayout::class.java.getDeclaredMethod(
+                "onMeasure",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            ).hook {
                 after {
-                    val v = instance as? View ?: return@after
+                    val v = instanceOrNull as? View ?: return@after
                     if (v.visibility == View.GONE && collapsedHomeHeaderNodes.containsKey(v)) {
                         if (v.measuredWidth != 0 || v.measuredHeight != 0) {
                             setMeasuredDimen.invoke(v, 0, 0)
