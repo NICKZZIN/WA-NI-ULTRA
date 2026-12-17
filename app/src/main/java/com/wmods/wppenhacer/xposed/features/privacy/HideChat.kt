@@ -164,7 +164,19 @@ class HideChat(loader: ClassLoader, preferences: SharedPreferences) : Feature(lo
     private fun isArchivedRowView(view: View?, archivePreviewClass: Class<*>?): Boolean {
         if (view == null) return false
         if (view is HideView || collapsedArchiveViews.containsKey(view)) return true
-        if (archivePreviewClass != null && archivePreviewClass.isInstance(view)) {
+        val clsName = view.javaClass.name
+        val matchesArchiveClass = (archivePreviewClass != null && archivePreviewClass.isInstance(view)) ||
+            clsName.contains("ArchivePreview", ignoreCase = true) ||
+            clsName.contains("ArchiveHeader", ignoreCase = true)
+        val matchesArchiveId = view.id > 0 && runCatching {
+            val entry = view.resources.getResourceEntryName(view.id)
+            entry == "archived_row" ||
+                entry == "archive_row" ||
+                entry == "conversations_archived_row" ||
+                entry == "conversations_archive_header"
+        }.getOrDefault(false)
+
+        if (matchesArchiveClass || matchesArchiveId) {
             val act = unwrapActivity(view.context)
             if (act == null || !act.javaClass.name.contains("ArchivedConversations", ignoreCase = true)) {
                 collapsedArchiveViews[view] = true

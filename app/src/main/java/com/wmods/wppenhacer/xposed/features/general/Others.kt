@@ -1,6 +1,8 @@
 package com.wmods.wppenhacer.xposed.features.general
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.SharedPreferences
 import android.os.BaseBundle
 import android.os.Message
@@ -11,9 +13,12 @@ import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewStub
+import android.view.ViewTreeObserver
 import android.widget.AbsListView
+import android.widget.FrameLayout
 import android.widget.HeaderViewListAdapter
 import android.widget.ListView
+import android.widget.Space
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.view.isVisible
@@ -295,7 +300,7 @@ class Others(loader: ClassLoader, preferences: SharedPreferences) : Feature(load
         if (!filterSeen) {
             disableHomeFilters()
         }
-        collapseHiddenHomeHeaders()
+        collapseHiddenHomeHeaders(filterSeen)
 
         if (xprefs.getBoolean("disable_swipe_up_in_group", false)) {
             disableSwipeUpInGroup()
@@ -303,11 +308,61 @@ class Others(loader: ClassLoader, preferences: SharedPreferences) : Feature(load
 
     }
 
-    private fun collapseHiddenHomeHeaders() {
+    private fun collapseHiddenHomeHeaders(filterSeen: Boolean) {
         val trackedHomeHeaders = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
-        val savedHeaderBounds = Collections.synchronizedMap(WeakHashMap<View, IntArray>())
-        val collapsedByUs = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
+        val savedHomeNodeBounds = Collections.synchronizedMap(WeakHashMap<View, IntArray>())
+        val collapsedHomeHeaderNodes = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
+        val monitoredHomeLists = Collections.synchronizedMap(WeakHashMap<ViewGroup, Boolean>())
         val zeroListHeadersByContext = Collections.synchronizedMap(WeakHashMap<Context, View>())
+
+        val contactRowContainerId = Utils.getID("contact_row_container", "id")
+        val swipeRevealContainerId = Utils.getID("conversations_swipe_to_reveal_container", "id")
+        val filterRecyclerId = Utils.getID("conversations_swipe_to_reveal_filter_recycler_view", "id")
+        val filterStubId = Utils.getID("conversations_swipe_to_reveal_filters_stub", "id")
+
+        fun unwrapHostActivity(ctx: Context?): Activity? {
+            var cur = ctx
+            var depth = 0
+            while (cur is ContextWrapper && depth < 12) {
+                if (cur is Activity) return cur
+                cur = cur.baseContext
+                depth++
+            }
+            return cur as? Activity
+        }
+
+        fun isHomeConversationsContext(view: View): Boolean {
+            val act = unwrapHostActivity(view.context) ?: return true
+            val actName = act.javaClass.name
+            if (actName.contains("ArchivedConversations", ignoreCase = true) ||
+                actName.contains("LockedConversations", ignoreCase = true) ||
+                actName.contains(".Conversation", ignoreCase = false)
+            ) {
+                return false
+            }
+            return true
+        }
+
+        fun isListContainer(v: View?): Boolean {
+            if (v !is ViewGroup) return false
+            return v is AbsListView || v.javaClass.name.contains("RecyclerView")
+        }
+
+        fun findConversationsListInside(root: View?): ViewGroup? {
+            if (root !is ViewGroup) return null
+            root.findViewById<ViewGroup>(android.R.id.list)?.let { if (isListContainer(it)) return it }
+            val queue = ArrayDeque<ViewGroup>()
+            queue.add(root)
+            while (queue.isNotEmpty()) {
+                val cur = queue.removeFirst()
+                if (isListContainer(cur)) return cur
+                for (i in 0 until cur.childCount) {
+                    val c = cur.getChildAt(i)
+                    if (c is ViewGroup) queue.add(c)
+                }
+            }
+            return null
+        }
 
         fun obtainZeroHeightListHeader(ctx: Context): View {
             return zeroListHeadersByContext.getOrPut(ctx) {
@@ -331,29 +386,64 @@ class Others(loader: ClassLoader, preferences: SharedPreferences) : Feature(load
             }
         }
 
-        fun hasAnyVisibleLeafContent(v: View?): Boolean {
-            if (v == null) return false
-            if (v is HideChat.HideView || HideChat.collapsedArchiveViews.containsKey(v) || hiddenHomeFilterViews.containsKey(v)) {
-                return false
-            }
-            if (v.visibility != View.VISIBLE && !collapsedByUs.containsKey(v)) return false
-            if (v.javaClass.name.contains("IGStatus")) return true
-            if (v.tag == "wae_filters") return true
-            if (v !is ViewGroup) {
-                return v.visibility == View.VISIBLE && v !is ViewStub
-            }
-            for (i in 0 until v.childCount) {
-                val child = v.getChildAt(i) ?: continue
-                if (hasAnyVisibleLeafContent(child)) return true
+        fun isHiddenFilterNode(v: View): Boolean {
+            if (filterSeen) return false
+            val id = v.id
+            return hiddenHomeFilterViews.containsKey(v) ||
+                (filterRecyclerId > 0 && id == filterRecyclerId) ||
+                (filterStubId > 0 && id == filterStubId)
+        }
+
+        fun containsChatRowContainer(v: View?): Boolean {
+            if (v == null || contactRowContainerId <= 0) return false
+            if (v.id == contactRowContainerId) return true
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    if (v.getChildAt(i)?.id == contactRowContainerId) return true
+                }
             }
             return false
         }
 
-        fun collapseSingleHeaderBox(box: View, hideVisibilityToo: Boolean) {
-            if (!savedHeaderBounds.containsKey(box)) {
+        fun hasAnyVisibleLeafContent(v: View?): Boolean {
+            if (v == null) return false
+            if (v is HideChat.HideView || HideChat.collapsedArchiveViews.containsKey(v) || isHiddenFilterNode(v)) {
+                return false
+            }
+            if (v.javaClass.name.contains("IGStatus") || v.tag == "wae_filters") {
+                return true
+            }
+            // Only wrapper ViewGroups collapsed by us are stored in collapsedHomeHeaderNodes;
+            // WhatsApp's own leaf widgets or containers hidden by WhatsApp itself reflect true visibility!
+            if (v.visibility != View.VISIBLE && !collapsedHomeHeaderNodes.containsKey(v)) {
+                return false
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    val child = v.getChildAt(i) ?: continue
+                    if (hasAnyVisibleLeafContent(child)) return true
+                }
+                return false
+            }
+            if (v is ViewStub || v is Space) return false
+            if (v.visibility != View.VISIBLE) return false
+            // Bare android.view.View (1px divider / empty spacer) is not actual header content
+            if (v.javaClass == View::class.java) return false
+            if (v is TextView &&
+                v.text.isNullOrBlank() &&
+                v.compoundDrawables.all { it == null } &&
+                v.compoundDrawablesRelative.all { it == null }
+            ) {
+                return false
+            }
+            return true
+        }
+
+        fun saveNodeBoundsIfNeeded(box: View) {
+            if (!savedHomeNodeBounds.containsKey(box)) {
                 val lp = box.layoutParams
                 val mlp = lp as? ViewGroup.MarginLayoutParams
-                savedHeaderBounds[box] = intArrayOf(
+                savedHomeNodeBounds[box] = intArrayOf(
                     lp?.width ?: ViewGroup.LayoutParams.MATCH_PARENT,
                     lp?.height ?: ViewGroup.LayoutParams.WRAP_CONTENT,
                     mlp?.leftMargin ?: 0,
@@ -364,170 +454,288 @@ class Others(loader: ClassLoader, preferences: SharedPreferences) : Feature(load
                     box.paddingLeft,
                     box.paddingTop,
                     box.paddingRight,
-                    box.paddingBottom
+                    box.paddingBottom,
+                    if (box is FrameLayout && box.measureAllChildren) 1 else 0
                 )
             }
-            if (hideVisibilityToo && box.visibility == View.VISIBLE) {
-                collapsedByUs[box] = true
-                box.visibility = View.GONE
+        }
+
+        /**
+         * Recursively collapses a 0-content Home header ViewGroup AND every inner wrapper ViewGroup
+         * (e.g. `FrameLayout -> FrameLayout`) so neither RecyclerView nor ListView (`MeasureSpec.UNSPECIFIED`)
+         * nor obfuscated FrameLayout subclasses can measure > 0px!
+         */
+        fun collapseHeaderTreeToZero(node: View): Boolean {
+            var mutated = false
+            saveNodeBoundsIfNeeded(node)
+
+            if (node is FrameLayout && node.measureAllChildren) {
+                node.measureAllChildren = false
+                mutated = true
             }
-            box.minimumHeight = 0
-            box.setPadding(0, 0, 0, 0)
-            box.layoutParams?.let { lp ->
-                var changed = false
+            if (node is ViewGroup) {
+                if (node.visibility == View.VISIBLE) {
+                    collapsedHomeHeaderNodes[node] = true
+                    node.visibility = View.GONE
+                    mutated = true
+                } else if (node.visibility == View.INVISIBLE) {
+                    collapsedHomeHeaderNodes[node] = true
+                    node.visibility = View.GONE
+                    mutated = true
+                } else {
+                    // Already GONE, still mark wrapper if we collapsed its bounds so FrameLayout.onMeasure enforces 0x0
+                    collapsedHomeHeaderNodes.putIfAbsent(node, false)
+                }
+            }
+            if (node.minimumHeight != 0) {
+                node.minimumHeight = 0
+                mutated = true
+            }
+            if (node.paddingTop != 0 || node.paddingBottom != 0 || node.paddingLeft != 0 || node.paddingRight != 0) {
+                node.setPadding(0, 0, 0, 0)
+                mutated = true
+            }
+            node.layoutParams?.let { lp ->
+                var lpChanged = false
                 if (lp.width != 0 || lp.height != 0) {
                     lp.width = 0
                     lp.height = 0
-                    changed = true
+                    lpChanged = true
                 }
                 if (lp is ViewGroup.MarginLayoutParams &&
                     (lp.topMargin != 0 || lp.bottomMargin != 0 || lp.leftMargin != 0 || lp.rightMargin != 0)
                 ) {
                     lp.setMargins(0, 0, 0, 0)
-                    changed = true
+                    lpChanged = true
                 }
-                if (changed) {
-                    box.layoutParams = lp
+                if (lpChanged) {
+                    node.layoutParams = lp
+                    mutated = true
                 }
             }
-        }
-
-        fun restoreSingleHeaderBox(box: View) {
-            if (collapsedByUs.remove(box) != null && box.visibility == View.GONE) {
-                box.visibility = View.VISIBLE
-            }
-            val saved = savedHeaderBounds[box] ?: return
-            box.minimumHeight = saved[6]
-            box.setPadding(saved[7], saved[8], saved[9], saved[10])
-            box.layoutParams?.let { lp ->
-                var changed = false
-                if ((lp.height == 0 && saved[1] != 0) || (lp.width == 0 && saved[0] != 0)) {
-                    lp.width = saved[0]
-                    lp.height = saved[1]
-                    changed = true
-                }
-                if (lp is ViewGroup.MarginLayoutParams) {
-                    if (lp.leftMargin != saved[2] || lp.topMargin != saved[3] ||
-                        lp.rightMargin != saved[4] || lp.bottomMargin != saved[5]
-                    ) {
-                        lp.setMargins(saved[2], saved[3], saved[4], saved[5])
-                        changed = true
+            if (node is ViewGroup) {
+                for (i in 0 until node.childCount) {
+                    val child = node.getChildAt(i) ?: continue
+                    // Only collapse wrapper ViewGroups; leave WhatsApp's own leaf widgets untouched so true state is preserved
+                    if (child is ViewGroup) {
+                        if (collapseHeaderTreeToZero(child)) {
+                            mutated = true
+                        }
                     }
                 }
-                if (changed) {
-                    box.layoutParams = lp
+            }
+            return mutated
+        }
+
+        fun restoreHeaderTree(node: View): Boolean {
+            var mutated = false
+            val hidVisibilityByUs = collapsedHomeHeaderNodes.remove(node)
+            if (hidVisibilityByUs == true && node.visibility == View.GONE) {
+                node.visibility = View.VISIBLE
+                mutated = true
+            }
+            val saved = savedHomeNodeBounds[node]
+            if (saved != null) {
+                if (node is FrameLayout && (saved[11] == 1) != node.measureAllChildren) {
+                    node.measureAllChildren = saved[11] == 1
                 }
+                if (node.minimumHeight != saved[6]) {
+                    node.minimumHeight = saved[6]
+                    mutated = true
+                }
+                if (node.paddingLeft != saved[7] || node.paddingTop != saved[8] ||
+                    node.paddingRight != saved[9] || node.paddingBottom != saved[10]
+                ) {
+                    node.setPadding(saved[7], saved[8], saved[9], saved[10])
+                    mutated = true
+                }
+                node.layoutParams?.let { lp ->
+                    var lpChanged = false
+                    if ((lp.height == 0 && saved[1] != 0) || (lp.width == 0 && saved[0] != 0)) {
+                        lp.width = saved[0]
+                        lp.height = saved[1]
+                        lpChanged = true
+                    }
+                    if (lp is ViewGroup.MarginLayoutParams) {
+                        if (lp.leftMargin != saved[2] || lp.topMargin != saved[3] ||
+                            lp.rightMargin != saved[4] || lp.bottomMargin != saved[5]
+                        ) {
+                            lp.setMargins(saved[2], saved[3], saved[4], saved[5])
+                            lpChanged = true
+                        }
+                    }
+                    if (lpChanged) {
+                        node.layoutParams = lp
+                        mutated = true
+                    }
+                }
+            }
+            if (node is ViewGroup) {
+                for (i in 0 until node.childCount) {
+                    val child = node.getChildAt(i) ?: continue
+                    if (child is ViewGroup && !isHiddenFilterNode(child)) {
+                        if (restoreHeaderTree(child)) {
+                            mutated = true
+                        }
+                    }
+                }
+            }
+            return mutated
+        }
+
+        fun syncTrackedHomeHeader(headerView: View): Boolean {
+            if (containsChatRowContainer(headerView)) return false
+            val hasContent = hasAnyVisibleLeafContent(headerView)
+            if (!hasContent) {
+                var changed = collapseHeaderTreeToZero(headerView)
+                val p = headerView.parent as? ViewGroup
+                if (p != null && !isListContainer(p) && p.childCount == 1) {
+                    trackedHomeHeaders[p] = true
+                    if (collapseHeaderTreeToZero(p)) changed = true
+                }
+                return changed
+            } else {
+                var changed = false
+                if (collapsedHomeHeaderNodes.containsKey(headerView) || savedHomeNodeBounds.containsKey(headerView)) {
+                    if (restoreHeaderTree(headerView)) changed = true
+                }
+                // Inside partially-visible swipe_to_reveal_container (e.g. Locked Chats visible, Filter Chips hidden),
+                // still collapse any 0-content filter child wrapper FrameLayout so it adds 0 extra height!
+                if (!filterSeen && swipeRevealContainerId > 0) {
+                    val swipeBox = if (headerView.id == swipeRevealContainerId) {
+                        headerView as? ViewGroup
+                    } else {
+                        (headerView as? ViewGroup)?.findViewById(swipeRevealContainerId)
+                    }
+                    if (swipeBox != null) {
+                        for (i in 0 until swipeBox.childCount) {
+                            val sub = swipeBox.getChildAt(i) ?: continue
+                            if (sub is ViewGroup && !hasAnyVisibleLeafContent(sub)) {
+                                if (collapseHeaderTreeToZero(sub)) changed = true
+                            }
+                        }
+                    }
+                }
+                return changed
             }
         }
 
-        fun syncTrackedHomeHeader(headerView: View) {
-            val isEmptyOrHidden = !hasAnyVisibleLeafContent(headerView)
-            if (isEmptyOrHidden) {
-                collapseSingleHeaderBox(headerView, hideVisibilityToo = headerView is ViewGroup)
-                val p = headerView.parent as? ViewGroup
-                if (p != null && p !is AbsListView && !p.javaClass.name.contains("RecyclerView") && p.childCount == 1) {
-                    trackedHomeHeaders[p] = true
-                    collapseSingleHeaderBox(p, hideVisibilityToo = true)
-                }
-            } else {
-                restoreSingleHeaderBox(headerView)
-                val p = headerView.parent as? ViewGroup
-                if (p != null && savedHeaderBounds.containsKey(p)) {
-                    restoreSingleHeaderBox(p)
+        fun syncAllHeadersInHomeList(listGroup: ViewGroup): Boolean {
+            var anyChanged = false
+            for (i in 0 until listGroup.childCount) {
+                val itemView = listGroup.getChildAt(i) ?: continue
+                if (contactRowContainerId > 0 && itemView.id == contactRowContainerId) continue
+                if (containsChatRowContainer(itemView)) continue
+                trackedHomeHeaders[itemView] = true
+                if (syncTrackedHomeHeader(itemView)) {
+                    anyChanged = true
+                } else if (!hasAnyVisibleLeafContent(itemView) && (itemView.height > 0 || itemView.measuredHeight > 0)) {
+                    collapseHeaderTreeToZero(itemView)
+                    anyChanged = true
                 }
             }
+            return anyChanged
+        }
+
+        fun attachHomeListMonitor(listGroup: ViewGroup?) {
+            if (listGroup == null || !isHomeConversationsContext(listGroup)) return
+            if (monitoredHomeLists.put(listGroup, true) != null) return
+
+            syncAllHeadersInHomeList(listGroup)
+
+            var consecutiveSkips = 0
+            listGroup.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    if (!listGroup.isAttachedToWindow) return true
+                    val changed = syncAllHeadersInHomeList(listGroup)
+                    if (changed && consecutiveSkips < 2) {
+                        consecutiveSkips++
+                        listGroup.requestLayout()
+                        return false
+                    }
+                    consecutiveSkips = 0
+                    return true
+                }
+            })
         }
 
         fun findEnclosingTrackedHomeHeader(v: View?): View? {
             var cur: Any? = v
             var hops = 0
             var topMatch: View? = null
-            while (cur is View && hops < 5) {
+            while (cur is View && hops < 6) {
                 if (trackedHomeHeaders.containsKey(cur)) {
                     topMatch = cur
                 }
                 val p = cur.parent
-                if (p is AbsListView || (p != null && p.javaClass.name.contains("RecyclerView"))) break
+                if (isListContainer(p as? View)) {
+                    if (!containsChatRowContainer(cur)) {
+                        trackedHomeHeaders[cur] = true
+                        topMatch = cur
+                    }
+                    break
+                }
                 cur = p
                 hops++
             }
             return topMatch
         }
 
-        // 1. Track all header views registered via HeaderFooterRecyclerViewAdapter (Home RecyclerView)
+        // 0. Enforce 0x0 measurement on collapsed FrameLayout header wrappers (beats ListView UNSPECIFIED & custom subclass onMeasure!)
         runCatching {
-            val addHeaderMethod = Unobfuscator.loadViewAddSearchBarMethod(classLoader)
-            addHeaderMethod.hook {
-                after {
-                    val arg0 = args.firstOrNull() ?: return@after
-                    val headerView: View? = if (arg0 is View) {
-                        arg0
-                    } else {
-                        runCatching {
-                            for (f in arg0.javaClass.declaredFields) {
-                                if (View::class.java.isAssignableFrom(f.type)) {
-                                    f.isAccessible = true
-                                    (f.get(arg0) as? View)?.let { return@runCatching it }
-                                }
-                            }
-                            null
-                        }.getOrNull()
-                    }
-                    if (headerView != null) {
-                        trackedHomeHeaders[headerView] = true
-                        syncTrackedHomeHeader(headerView)
-                    }
-                }
-            }
+            val setMeasuredDimen = View::class.java.getDeclaredMethod(
+                "setMeasuredDimension",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            ).apply { isAccessible = true }
 
-            // Hook onBindViewHolder on HeaderFooterRecyclerViewAdapter so wrapper ViewHolder.itemView collapses to 0px too
-            val adapterCls = addHeaderMethod.declaringClass
-            generateSequence(adapterCls) { it.superclass }
-                .takeWhile { it != Any::class.java && !it.name.startsWith("java.") }
-                .flatMap { it.declaredMethods.asSequence() }
-                .filter { m ->
-                    !Modifier.isStatic(m.modifiers) &&
-                        !Modifier.isAbstract(m.modifiers) &&
-                        m.parameterCount == 2 &&
-                        m.parameterTypes[1] == Int::class.javaPrimitiveType &&
-                        m.returnType == Void.TYPE
-                }
-                .forEach { bindMethod ->
-                    runCatching {
-                        bindMethod.hook {
-                            after {
-                                val holder = args.firstOrNull() ?: return@after
-                                val itemView = extractViewHolderItemView(holder) ?: return@after
-                                val isHeaderHolder = trackedHomeHeaders.containsKey(itemView) ||
-                                    (itemView is ViewGroup && (0 until itemView.childCount).any {
-                                        val c = itemView.getChildAt(it)
-                                        c != null && (
-                                            trackedHomeHeaders.containsKey(c) ||
-                                                c is HideChat.HideView ||
-                                                HideChat.collapsedArchiveViews.containsKey(c)
-                                            )
-                                    })
-                                if (isHeaderHolder) {
-                                    trackedHomeHeaders[itemView] = true
-                                    syncTrackedHomeHeader(itemView)
-                                }
-                            }
+            FrameLayout::class.java.resolve().method {
+                name = "onMeasure"
+                parameters(Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!)
+            }.hook {
+                after {
+                    val v = instance as? View ?: return@after
+                    if (v.visibility == View.GONE && collapsedHomeHeaderNodes.containsKey(v)) {
+                        if (v.measuredWidth != 0 || v.measuredHeight != 0) {
+                            setMeasuredDimen.invoke(v, 0, 0)
                         }
                     }
                 }
+            }
         }.onFailure { logDebug(it) }
 
-        // 2. Also handle ListView + HeaderViewListAdapter headers on HomeActivity (where ListView treats lp.height=0 as UNSPECIFIED!)
+        // 1. Hook ConversationsFragment.onCreateView directly to attach monitor onto the Home Conversations ListView/RecyclerView
+        runCatching {
+            val archivedFragmentClass = runCatching {
+                Unobfuscator.findFirstClassUsingName(
+                    classLoader,
+                    StringMatchType.EndsWith,
+                    ".ArchivedConversationsFragment"
+                )
+            }.getOrNull()
+            Unobfuscator.loadGetViewConversationMethod(classLoader).hook {
+                after {
+                    if (archivedFragmentClass != null && archivedFragmentClass.isInstance(instanceOrNull)) return@after
+                    val rootView = result as? ViewGroup ?: return@after
+                    findConversationsListInside(rootView)?.let { listGroup ->
+                        attachHomeListMonitor(listGroup)
+                    }
+                }
+            }
+        }.onFailure { logDebug(it) }
+
+        // 2. Also handle ListView + HeaderViewListAdapter headers on HomeActivity
         runCatching {
             ListView::class.java.resolve().method {
                 name = "addHeaderView"
                 parameters(View::class.java, Any::class.java, Boolean::class.javaPrimitiveType!!)
             }.hookAll {
                 before {
-                    val lv = instance as? View ?: return@before
+                    val lv = instance as? ViewGroup ?: return@before
                     if (lv.javaClass.name.contains("conversation.ConversationListView")) return@before
                     val header = args.firstOrNull() as? View ?: return@before
                     trackedHomeHeaders[header] = true
+                    attachHomeListMonitor(lv)
                 }
             }
 
@@ -544,6 +752,7 @@ class Others(loader: ClassLoader, preferences: SharedPreferences) : Feature(load
                         val headerView = result as? View ?: return@after
                         trackedHomeHeaders[headerView] = true
                         if (!hasAnyVisibleLeafContent(headerView)) {
+                            collapseHeaderTreeToZero(headerView)
                             result = obtainZeroHeightListHeader(headerView.context)
                         }
                     }
@@ -551,9 +760,24 @@ class Others(loader: ClassLoader, preferences: SharedPreferences) : Feature(load
             }
         }.onFailure { logDebug(it) }
 
-        // 3. Dynamically re-sync whenever WhatsApp toggles visibility of Locked Chats / Archived Chats / Filters
+        // 3. Zero-DexKit live discovery & dynamic re-sync whenever Locked Chats / Archived Chats / Filters attach or toggle visibility
         val visibilityMask = 0x0000000C
         ViewHookDispatcher.onAttachedToWindow(this) { view ->
+            val vid = view.id
+            if ((contactRowContainerId > 0 && vid == contactRowContainerId) ||
+                (swipeRevealContainerId > 0 && vid == swipeRevealContainerId)
+            ) {
+                var cur: Any? = view.parent
+                var hops = 0
+                while (cur is View && hops < 5) {
+                    if (isListContainer(cur)) {
+                        attachHomeListMonitor(cur as ViewGroup)
+                        break
+                    }
+                    cur = cur.parent
+                    hops++
+                }
+            }
             findEnclosingTrackedHomeHeader(view)?.let { syncTrackedHomeHeader(it) }
         }
         ViewHookDispatcher.onSetFlags(this) { view, flags, mask ->

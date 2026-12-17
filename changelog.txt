@@ -1,3 +1,11 @@
+[WA-NI-ULTRA 1.9.3]
+
+[HOME HEADER 0x0 COLLAPSE & 2-3 ITEM ALBUM FIX]
+* Eliminated the residual empty `FrameLayout -> FrameLayout` header space below **Conversas trancadas** / **Conversas arquivadas** on the Home Screen:
+  - Added recursive `0×0` wrapper tree collapsing (`collapseHeaderTreeToZero`), `FrameLayout.onMeasure` `0×0` enforcement, `ViewTreeObserver.OnPreDrawListener` Home list header sync, and full `ConversationsFragment` obfuscated superclass traversal
+* Fixed Sticker Bot refusing small WhatsApp Media Albums (`2` or `3` photos/videos):
+  - Lowered album cluster thresholds from `4+` to `2+` across SQLite (`message_association`, `message_group_id`, `FMessageAlbum` container rows, and outgoing captioned batches) and UI (`ConversationRowAlbum` / `FMessageAlbum` in-memory unwrapping + read-only `msgstore.db` cold-start fallback)
+
 [WA-NI-ULTRA 1.9.2]
 
 [UPDATE CHECKER & BUILD FIX]

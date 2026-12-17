@@ -517,43 +517,72 @@ class ContextMenuActionProvider(
             }
 
             // 1. Check multi-message ConversationRowAlbum getter FIRST (`getFMessages()`)
+            val isAlbumRowView = clsName.contains("Album", ignoreCase = true)
+            var foundFromAlbumGetter = false
             runCatching {
                 val listObj = ReflectionUtils.callMethod(cur, "getFMessages")
-                extractFMessagesFromObject(listObj, collected, 0)
+                val beforeCount = collected.size
+                extractFMessagesFromObject(listObj, collected, 0, allowTwoItemAlbum = true)
+                if (collected.size > beforeCount) {
+                    foundFromAlbumGetter = true
+                }
             }
-            if (collected.size >= 4) {
+            if ((foundFromAlbumGetter && collected.size >= 2) || collected.size >= 4) {
                 break
             }
 
             // 2. Check ConversationItemListener bound view map & single-row `getFMessage()`
             val isBoundRow = ConversationItemListener.listItems.containsKey(cur)
             runCatching {
-                ConversationItemListener.listItems[cur]?.message?.let { putFMessage(collected, it) }
+                ConversationItemListener.listItems[cur]?.message?.let { boundFm ->
+                    val unwrapped = extractDirectAlbumChildrenFromObject(boundFm.getObject())
+                    if (unwrapped.size >= 2) {
+                        unwrapped.forEach { putFMessage(collected, it) }
+                    } else {
+                        putFMessage(collected, boundFm)
+                    }
+                }
             }
             runCatching {
                 val obj = ReflectionUtils.callMethod(cur, "getFMessage")
-                extractFMessagesFromObject(obj, collected, 0)
+                extractFMessagesFromObject(obj, collected, 0, allowTwoItemAlbum = true)
             }
 
             // 3. Check View tag ONLY if still empty
             if (collected.isEmpty()) {
                 cur.tag?.let { tagObj ->
-                    extractFMessagesFromObject(tagObj, collected, 0)
+                    extractFMessagesFromObject(tagObj, collected, 0, allowTwoItemAlbum = isAlbumRowView)
                 }
             }
 
-            // 4. Inspect direct row fields ONLY if still empty (never overwrite or expand a found single row with chat caches!)
-            if (collected.isEmpty()) {
-                extractFMessagesFromHolderFields(cur, collected, stopAtAndroidView = true, holderDepth = 0)
-            }
-            if (collected.isEmpty()) {
-                extractFMessagesFromZeroArgMethods(cur, collected)
-            }
-
-            // Stop climbing as soon as we reach the bound message row view or a direct child of ListView/RecyclerView
+            // 4. Inspect direct Album `List<FMessage>` fields/getters on the bound row view itself
+            // (handles obfuscated `ConversationRowAlbum` for 2-item, 3-item, and 4..100+ item albums without scanning nested delegates!)
             val parentView = cur.parent
             val parentIsList = parentView is AdapterView<*> ||
                 (parentView != null && parentView.javaClass.name.contains("RecyclerView"))
+
+            if (collected.size <= 1 && (isBoundRow || parentIsList || isAlbumRowView)) {
+                val directAlbumItems = extractDirectAlbumChildrenFromObject(cur)
+                if (directAlbumItems.size >= 2) {
+                    collected.clear()
+                    directAlbumItems.forEach { putFMessage(collected, it) }
+                }
+            }
+
+            if (collected.isEmpty()) {
+                extractFMessagesFromHolderFields(
+                    cur,
+                    collected,
+                    stopAtAndroidView = true,
+                    holderDepth = 0,
+                    allowTwoItemAlbum = isAlbumRowView
+                )
+            }
+            if (collected.isEmpty()) {
+                extractFMessagesFromZeroArgMethods(cur, collected, allowTwoItemAlbum = isAlbumRowView)
+            }
+
+            // Stop climbing as soon as we reach the bound message row view or a direct child of ListView/RecyclerView
             if (collected.isNotEmpty() && (isBoundRow || parentIsList)) {
                 break
             }
@@ -564,7 +593,11 @@ class ContextMenuActionProvider(
         return collected.values.toList()
     }
 
-    private fun extractFMessagesFromZeroArgMethods(view: View, out: MutableMap<String, FMessageWpp>) {
+    private fun extractFMessagesFromZeroArgMethods(
+        view: View,
+        out: MutableMap<String, FMessageWpp>,
+        allowTwoItemAlbum: Boolean = false
+    ) {
         var cls: Class<*>? = view.javaClass
         var depth = 0
         while (cls != null && cls != View::class.java && cls != ViewGroup::class.java && depth < 10) {
@@ -582,7 +615,7 @@ class ContextMenuActionProvider(
                 runCatching {
                     m.isAccessible = true
                     val res = m.invoke(view)
-                    extractFMessagesFromObject(res, out, 1)
+                    extractFMessagesFromObject(res, out, 1, allowTwoItemAlbum = allowTwoItemAlbum)
                 }
             }
             cls = cls.superclass
@@ -605,7 +638,8 @@ class ContextMenuActionProvider(
         holder: Any,
         out: MutableMap<String, FMessageWpp>,
         stopAtAndroidView: Boolean = false,
-        holderDepth: Int = 0
+        holderDepth: Int = 0,
+        allowTwoItemAlbum: Boolean = false
     ) {
         if (holderDepth > 1) return
         var cls: Class<*>? = holder.javaClass
@@ -640,9 +674,15 @@ class ContextMenuActionProvider(
                     field.isAccessible = true
                     val value = field.get(holder) ?: return@runCatching
                     if (isDirectOrInterfaceMatch || isListOrArray) {
-                        extractFMessagesFromObject(value, out, 1)
+                        extractFMessagesFromObject(value, out, 1, allowTwoItemAlbum = allowTwoItemAlbum)
                     } else if (isNestedWhatsappHolder && out.isEmpty()) {
-                        extractFMessagesFromHolderFields(value, out, stopAtAndroidView = false, holderDepth = holderDepth + 1)
+                        extractFMessagesFromHolderFields(
+                            value,
+                            out,
+                            stopAtAndroidView = false,
+                            holderDepth = holderDepth + 1,
+                            allowTwoItemAlbum = allowTwoItemAlbum
+                        )
                     }
                 }
             }
@@ -654,11 +694,19 @@ class ContextMenuActionProvider(
     private fun extractFMessagesFromObject(
         obj: Any?,
         out: MutableMap<String, FMessageWpp>,
-        depth: Int
+        depth: Int,
+        allowTwoItemAlbum: Boolean = false
     ) {
         if (obj == null || depth > 2) return
         if (FMessageWpp.TYPE.isInstance(obj)) {
-            runCatching { putFMessage(out, FMessageWpp(obj)) }
+            runCatching {
+                val unwrapped = extractDirectAlbumChildrenFromObject(obj)
+                if (unwrapped.size >= 2) {
+                    unwrapped.forEach { putFMessage(out, it) }
+                } else {
+                    putFMessage(out, FMessageWpp(obj))
+                }
+            }
             return
         }
         if (FMessageWpp.Key.TYPE.isInstance(obj)) {
@@ -667,22 +715,78 @@ class ContextMenuActionProvider(
             }
             return
         }
+        val minAlbumSize = if (allowTwoItemAlbum) 2 else 4
         when (obj) {
             is List<*> -> {
                 if (obj.isEmpty() || obj.size > 160) return
                 val wrapped = wrapElementsAsFMessages(obj)
-                if (isCoherentAlbumOrSelection(wrapped)) {
+                if (isCoherentAlbumOrSelection(wrapped, minAlbumSize)) {
                     wrapped.forEach { putFMessage(out, it) }
                 }
             }
             is Array<*> -> {
                 if (obj.isEmpty() || obj.size > 160) return
                 val wrapped = wrapElementsAsFMessages(obj.asList())
-                if (isCoherentAlbumOrSelection(wrapped)) {
+                if (isCoherentAlbumOrSelection(wrapped, minAlbumSize)) {
                     wrapped.forEach { putFMessage(out, it) }
                 }
             }
         }
+    }
+
+    /**
+     * Inspects ONLY direct non-static `List` / `Array` fields and 0-arg `Collection`-returning methods
+     * declared on an `FMessageAlbum` or `ConversationRowAlbum` instance (never traversing nested delegates or Maps).
+     * Returns the 2..150 child `FMessageWpp` items if `target` is a genuine WhatsApp Album object/row, or `emptyList()` otherwise.
+     */
+    private fun extractDirectAlbumChildrenFromObject(target: Any?): List<FMessageWpp> {
+        if (target == null) return emptyList()
+        var cls: Class<*>? = target.javaClass
+        var depth = 0
+        while (cls != null && cls != Any::class.java && cls != View::class.java && cls != ViewGroup::class.java && depth < 8) {
+            val pkg = cls.name
+            if (pkg.startsWith("android.") || pkg.startsWith("androidx.") || pkg.startsWith("java.")) break
+
+            for (f in cls.declaredFields) {
+                if (java.lang.reflect.Modifier.isStatic(f.modifiers)) continue
+                val ft = f.type
+                if (!Collection::class.java.isAssignableFrom(ft) && !ft.isArray) continue
+                val candidate = runCatching {
+                    f.isAccessible = true
+                    val v = f.get(target) ?: return@runCatching emptyList<FMessageWpp>()
+                    when (v) {
+                        is Collection<*> -> if (v.size in 2..160) wrapElementsAsFMessages(v) else emptyList()
+                        is Array<*> -> if (v.size in 2..160) wrapElementsAsFMessages(v.asList()) else emptyList()
+                        else -> emptyList()
+                    }
+                }.getOrDefault(emptyList())
+                if (candidate.size >= 2 && isCoherentAlbumOrSelection(candidate, minAlbumSize = 2)) {
+                    return candidate
+                }
+            }
+
+            for (m in cls.declaredMethods) {
+                if (java.lang.reflect.Modifier.isStatic(m.modifiers) || m.parameterCount != 0) continue
+                val rt = m.returnType
+                if (!Collection::class.java.isAssignableFrom(rt) && !rt.isArray) continue
+                val candidate = runCatching {
+                    m.isAccessible = true
+                    val v = m.invoke(target) ?: return@runCatching emptyList<FMessageWpp>()
+                    when (v) {
+                        is Collection<*> -> if (v.size in 2..160) wrapElementsAsFMessages(v) else emptyList()
+                        is Array<*> -> if (v.size in 2..160) wrapElementsAsFMessages(v.asList()) else emptyList()
+                        else -> emptyList()
+                    }
+                }.getOrDefault(emptyList())
+                if (candidate.size >= 2 && isCoherentAlbumOrSelection(candidate, minAlbumSize = 2)) {
+                    return candidate
+                }
+            }
+
+            cls = cls.superclass
+            depth++
+        }
+        return emptyList()
     }
 
     private fun wrapElementsAsFMessages(items: Iterable<*>): List<FMessageWpp> {
@@ -698,13 +802,13 @@ class ContextMenuActionProvider(
     }
 
     /**
-     * Strictly accepts either a single message (`size == 1`) or an actual WhatsApp Album bubble (`size >= 4`,
-     * up to 100+ items) from the exact same chat and sender, rejecting chat-wide message caches!
+     * Strictly accepts either a single message (`size == 1`) or an actual WhatsApp Album bubble (`size >= minAlbumSize`,
+     * supporting 2-item, 3-item, and 4..100+ item albums) from the exact same chat and sender!
      */
-    private fun isCoherentAlbumOrSelection(items: List<FMessageWpp>): Boolean {
+    private fun isCoherentAlbumOrSelection(items: List<FMessageWpp>, minAlbumSize: Int = 4): Boolean {
         if (items.isEmpty()) return false
         if (items.size == 1) return true
-        if (items.size < 4) return false
+        if (items.size < minAlbumSize) return false
 
         val firstKey = runCatching { items.first().key }.getOrNull() ?: return false
         val firstChat = runCatching { firstKey.remoteJid.userRawString }.getOrNull()

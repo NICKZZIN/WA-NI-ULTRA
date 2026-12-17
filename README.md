@@ -3,11 +3,11 @@
 Módulo Xposed completo para **WhatsApp** e **WhatsApp Business** (via LSPosed / Vector / YukiHookAPI 1.5), **100% gratuito**, **100% traduzido em Português** e com **Bot de Figurinhas e Áudio integrado** — sem chaves de API externas, sem pareamento e sem planos pagos.
 
 - **Telegram:** [@NickC137](https://t.me/NickC137)
-- **Versão atual:** `1.9.2`
+- **Versão atual:** `1.9.3`
 
 ---
 
-## Principais Novidades (v1.9.2)
+## Principais Novidades (v1.9.3)
 
 ### 1. Bot Sob Demanda (0% Bateria em Repouso) + Sessão Blindada + Atalhos `/s` e `/ss`
 - **Motor Sob Demanda com Hibernação Automática:** o Xposed vigia o chat com `0%` de gasto de bateria e **só acorda o motor Baileys no exato momento em que um comando é enviado**, voltando a hibernar automaticamente 90s após o envio (`0 MB` de RAM e `0%` de bateria parada!).
@@ -17,7 +17,7 @@ Módulo Xposed completo para **WhatsApp** e **WhatsApp Business** (via LSPosed /
   - **`/figsom`** ou **`/ss`** — **Exclusivo para vídeos com som** (animação + áudio Ogg/Opus 48 kHz embutidos na mesma figurinha oficial `🔊`).
   - **`/limites`** — exibe todos os limites de foto, vídeo e áudio.
 - **Suporte Completo a Álbuns do WhatsApp + 2 Botões na Barra de Reações:**
-  - Os comandos **`/fig`** e **`/figsom`** reconhecem **Álbuns de Mídia** (4+ fotos/vídeos agrupados): basta responder ao álbum no chat ou enviar o álbum com o comando na legenda (com reações progressivas `⏳` › `2️⃣`..`🔟` › `✅`/`🔊`).
+  - Os comandos **`/fig`** e **`/figsom`** reconhecem **Álbuns de Mídia** (2, 3 e 4..100+ fotos/vídeos agrupados): basta responder ao álbum no chat ou enviar o álbum com o comando na legenda (com reações progressivas `⏳` › `2️⃣`..`🔟` › `✅`/`🔊`).
   - Ao segurar o dedo em qualquer mídia única **ou em álbuns**, aparecem **2 botões compactos** logo abaixo dos emojis de reação: **`Figurinha`** (para fotos, GIFs e vídeos sem som) e **`Fig. c/ Som`** (para vídeos com áudio embutido 🔊).
 - **Qualidade Ultra HD Nível Nickzzap (`libwebp 1.5.0` Nativo C/NEON + Limite Real `1 MB` + até `60s` @ `30 FPS`):**
   - Motor nativo `WebPAnimEncoder` (`libwebp 1.5.0`) com busca binária em 22 níveis monotônicos (até **30 FPS em 512×512**), filtro espacial-temporal 3D estilo `hqdn3d` (zera ruído de câmera no fundo para gastar todo o bitrate no movimento) e orçamento real de **`1 MB`** (`990 KB` WebP + até `256 KB` de áudio Opus 48 kHz VBR adaptativo 64/48/36 kbps sincronizado via `PTS - STARTPTS` por até **60 segundos**).

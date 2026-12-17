@@ -2910,25 +2910,40 @@ object Unobfuscator {
             StringMatchType.EndsWith,
             ".ConversationsFragment"
         )
-        return generateSequence(convClass) { it.superclass }
-            .takeWhile { it.name.contains("ConversationsFragment") }
-            .firstNotNullOfOrNull { clazz ->
-                val clsData = bridge.getClassData(clazz.name) ?: return@firstNotNullOfOrNull null
-                val candidates = clsData.findMethod {
-                    matcher {
-                        returnType = "int"
-                        paramCount = 0
-                    }
-                }.filter { !Modifier.isStatic(it.modifiers) && !Modifier.isAbstract(it.modifiers) }
+        val hierarchy = generateSequence(convClass) { it.superclass }
+            .takeWhile { cls ->
+                cls != Any::class.java &&
+                    !cls.name.startsWith("androidx.") &&
+                    !cls.name.startsWith("android.") &&
+                    !cls.name.startsWith("java.")
+            }
+            .toList()
 
-                candidates.firstOrNull { m ->
+        return hierarchy.firstNotNullOfOrNull { clazz ->
+            val clsData = bridge.getClassData(clazz.name) ?: return@firstNotNullOfOrNull null
+            clsData.findMethod {
+                matcher {
+                    returnType = "int"
+                    paramCount = 0
+                }
+            }.firstOrNull { m ->
+                !Modifier.isStatic(m.modifiers) &&
+                    !Modifier.isAbstract(m.modifiers) &&
                     m.usingNumbers.any { n ->
                         n.bitWidth == 32 &&
                             ((n.intValue() ushr 24) == 0x7F) &&
                             (((n.intValue() ushr 16) and 0xFF) == 0x07)
                     }
-                } ?: candidates.firstOrNull { Modifier.isPrivate(it.modifiers) }
-            } ?: throw RuntimeException("ConversationsFragment height calculation method not found")
+            }
+        } ?: hierarchy.firstNotNullOfOrNull { clazz ->
+            bridge.getClassData(clazz.name)?.findMethod {
+                matcher {
+                    returnType = "int"
+                    paramCount = 0
+                    modifiers = Modifier.PRIVATE
+                }
+            }?.firstOrNull()
+        } ?: throw RuntimeException("ConversationsFragment height calculation method not found")
     }
 
     @JvmStatic
@@ -2982,7 +2997,12 @@ object Unobfuscator {
                 ".ConversationsFragment"
             )
             val methodData = generateSequence(convClass) { it.superclass }
-                .takeWhile { it.name.contains("ConversationsFragment") }
+                .takeWhile { cls ->
+                    cls != Any::class.java &&
+                        !cls.name.startsWith("androidx.") &&
+                        !cls.name.startsWith("android.") &&
+                        !cls.name.startsWith("java.")
+                }
                 .firstNotNullOfOrNull { clazz ->
                     bridge.getClassData(clazz.name)?.findMethod {
                         matcher {
