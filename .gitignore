@@ -12,3 +12,7 @@ key.jks
 key_base64.txt
 /app/.project
 /app/src/main/jniLibs/
+.auto_push_trigger.txt
+.auto_push_status.txt
+Iniciar_AutoPush.bat
+scripts/auto_push_watcher.ps1
