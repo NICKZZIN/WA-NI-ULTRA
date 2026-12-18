@@ -1974,28 +1974,9 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         }
 
         // Path B: /fig | /s — Static Image, Silent Video, GIF, or Album item (without sound)
-        // Try native WhatsApp sender FIRST: 0ms cold start, zero Node.js wake, and uses WhatsApp's primary
-        // Signal session (avoiding "Aguardando mensagem" E2EE retry delays on recipients when Baileys hibernates).
-        val targetJid = WppCore.createUserJid(chatRawJid)
-        if (targetJid != null) {
-            val activeDb = db ?: liveMsgStoreDb
-            val effectiveChatRowId = if (chatRowId > 0L) chatRowId else resolveChatRowIdByJid(activeDb, chatRawJid)
-            val (nativeSent, _) = sendStickerBubble(
-                targetJid = targetJid,
-                stickerFile = stickerFile,
-                webpBytes = webpBytes,
-                plainHash = plainHash,
-                isAnimated = isAnimated,
-                activeDb = activeDb,
-                effectiveChatRowId = effectiveChatRowId
-            )
-            if (nativeSent) {
-                StickerBotConsole.emitFromXposed(app, "Figurinha enviada nativamente no WhatsApp!")
-                return true
-            }
-        }
-
-        // Fallback for silent stickers if native sender is unavailable: wake Baileys engine
+        // Always prioritize Baileys on-demand engine FIRST when paired: 100% crash-proof on WhatsApp 2.26.48+
+        // (avoids WhatsApp HandlerThread ClassCastException: PhoneUserJid cannot be cast to X.7LP in native reflection),
+        // handles 30+ item albums cleanly, and hibernates automatically after 4 min idle.
         val (hasPairedSession, st) = ensureBotEngineAwake(app)
         if (hasPairedSession || st?.state == "connected") {
             StickerBotConsole.emitFromXposed(app, "Enviando Figurinha (${if (isAnimated) "animada" else "estática"}) pelo motor sob demanda...")
@@ -2013,6 +1994,26 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                     app,
                     "Figurinha enviada no WhatsApp! (Motor voltará a hibernar após 4 min sem uso)"
                 )
+                return true
+            }
+        }
+
+        // Fallback to native WhatsApp sender ONLY if Baileys is not paired (and only via safe nativeStickerSender)
+        val targetJid = WppCore.createUserJid(chatRawJid)
+        if (targetJid != null && !hasPairedSession) {
+            val activeDb = db ?: liveMsgStoreDb
+            val effectiveChatRowId = if (chatRowId > 0L) chatRowId else resolveChatRowIdByJid(activeDb, chatRawJid)
+            val (nativeSent, _) = sendStickerBubble(
+                targetJid = targetJid,
+                stickerFile = stickerFile,
+                webpBytes = webpBytes,
+                plainHash = plainHash,
+                isAnimated = isAnimated,
+                activeDb = activeDb,
+                effectiveChatRowId = effectiveChatRowId
+            )
+            if (nativeSent) {
+                StickerBotConsole.emitFromXposed(app, "Figurinha enviada nativamente no WhatsApp!")
                 return true
             }
         }

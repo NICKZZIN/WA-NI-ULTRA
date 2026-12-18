@@ -13,6 +13,9 @@
   - Separated diff highlights across versions: characters removed/replaced now appear in red strikethrough on the original/previous message, while corrections/additions appear cleanly in green bold on the edited message, with clearer `(Mensagem Original)` and `✏️ (Mensagem editada: ...)` labels
 * Added selectable View Once download button position (`DownloadViewOnce.kt`, `fragment_media.xml`):
   - New **Posição do botão de download** selector (`downloadviewonce_position`) lets the user switch exclusively between **Dentro da mídia aberta (barra superior)** (default) or **Na bolha do chat (antes de abrir)** (top-right corner above the timestamp, saving without opening the media)
+* Fixed WhatsApp crash (`ClassCastException: PhoneUserJid cannot be cast to X.7LP`) when sending stickers from large albums:
+  - Restored Baileys on-demand sender as primary path for silent stickers (`/fig`, `/s`, `Figurinha`) so WhatsApp's internal `HandlerThread` reflection path is never triggered when the bot is paired
+  - Hardened `.github/workflows/release.yml` to collect all signed release APKs into `release_apks/*.apk` with `fail_on_unmatched_files: true`
 
 [WA-NI-ULTRA 1.9.7]
 

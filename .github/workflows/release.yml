@@ -72,15 +72,21 @@ jobs:
       - name: Build all variants
         run: ./gradlew assembleWhatsappRelease assembleBusinessRelease
 
+      - name: Collect release APKs
+        run: |
+          mkdir -p release_apks
+          find app/build/outputs/apk -type f -name "*.apk" ! -name "*unsigned*" -exec cp -v {} release_apks/ \;
+          ls -la release_apks/
+          test -n "$(ls -A release_apks/*.apk 2>/dev/null)" || { echo "ERROR: No release APKs found!"; find app/build/outputs -maxdepth 4; exit 1; }
+
       - name: Upload to GitHub release
         uses: softprops/action-gh-release@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           name: WA-NI-ULTRA ${{ steps.vars.outputs.version }}
           body_path: changelog.txt
-          files: |
-            app/build/outputs/apk/whatsapp/release/WaEnhancer*.apk
-            app/build/outputs/apk/business/release/WaEnhancer-Business*.apk
+          files: release_apks/*.apk
+          fail_on_unmatched_files: true
           tag_name: ${{ steps.vars.outputs.tag }}
 
       - name: Upload Proguard mappings
