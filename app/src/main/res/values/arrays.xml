@@ -267,4 +267,12 @@
         <item>6</item>
         <item>8</item>
     </string-array>
+    <string-array name="downloadviewonce_position_entries">
+        <item>@string/downloadviewonce_pos_viewer</item>
+        <item>@string/downloadviewonce_pos_bubble</item>
+    </string-array>
+    <string-array name="downloadviewonce_position_values">
+        <item>viewer</item>
+        <item>bubble</item>
+    </string-array>
 </resources>

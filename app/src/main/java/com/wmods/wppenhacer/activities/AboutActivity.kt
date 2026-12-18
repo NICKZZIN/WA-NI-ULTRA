@@ -21,8 +21,10 @@ import com.wmods.wppenhacer.BuildConfig
 import com.wmods.wppenhacer.R
 import com.wmods.wppenhacer.activities.base.BaseActivity
 import com.wmods.wppenhacer.databinding.ActivityAboutBinding
+import com.wmods.wppenhacer.utils.ApkUpdater
 import com.wmods.wppenhacer.utils.ConfigBackupManager
 import com.wmods.wppenhacer.utils.MessageHistoryBackupManager
+import com.wmods.wppenhacer.utils.StickerRestore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -70,6 +72,13 @@ class AboutActivity : BaseActivity() {
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) {
                 startHistoryRestoreFromUri(uri)
+            }
+        }
+
+    private val pickStickersZipRestoreLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                promptTargetAndRestoreStickersZip(uri)
             }
         }
 
@@ -205,6 +214,26 @@ class AboutActivity : BaseActivity() {
                 .show()
         }
 
+        binding.btnBackupStickersNow.setOnClickListener {
+            if (!ConfigBackupManager.hasStorageAccess(this)) {
+                App.showRequestStoragePermission(this)
+                return@setOnClickListener
+            }
+            promptTargetAndBackupStickers()
+        }
+
+        binding.btnRestoreStickersZip.setOnClickListener {
+            if (!ConfigBackupManager.hasStorageAccess(this)) {
+                App.showRequestStoragePermission(this)
+                return@setOnClickListener
+            }
+            pickStickersZipRestoreLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+        }
+
+        binding.btnUpdateInstallMode.setOnClickListener {
+            showUpdateInstallModeDialog()
+        }
+
         binding.switchWaShare.setOnCheckedChangeListener { _, isChecked ->
             prefs.edit { putBoolean(ConfigBackupManager.PREF_ENABLE_WA_SHARE, isChecked) }
             binding.switchAutoImport.isEnabled = isChecked
@@ -310,6 +339,129 @@ class AboutActivity : BaseActivity() {
         } else {
             getString(R.string.history_interval_daily)
         }
+
+        val updateMode = ApkUpdater.getInstallMode(this)
+        binding.tvUpdateInstallMode.text = "Modo atual: ${ApkUpdater.getModeDisplayLabel(updateMode)}"
+    }
+
+    private fun showUpdateInstallModeDialog() {
+        val modes = arrayOf(
+            ApkUpdater.MODE_ASK,
+            ApkUpdater.MODE_AUTO_ROOT,
+            ApkUpdater.MODE_MANUAL
+        )
+        val labels = modes.map { ApkUpdater.getModeDisplayLabel(it) }.toTypedArray()
+        val curIdx = modes.indexOf(ApkUpdater.getInstallMode(this)).coerceAtLeast(0)
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Modo de instalação de atualizações")
+            .setSingleChoiceItems(labels, curIdx) { dlg, which ->
+                ApkUpdater.setInstallMode(this, modes[which])
+                syncSwitches()
+                dlg.dismiss()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun promptTargetAndBackupStickers() {
+        binding.btnBackupStickersNow.isEnabled = false
+        lifecycleScope.launch(Dispatchers.IO) {
+            val targets = if (StickerRestore.isRootAvailable) StickerRestore.findTargets() else null
+            withContext(Dispatchers.Main) {
+                if (isDestroyed) return@withContext
+                binding.btnBackupStickersNow.isEnabled = true
+                when {
+                    targets == null -> Toast.makeText(this@AboutActivity, R.string.restore_stickers_no_root, Toast.LENGTH_LONG).show()
+                    targets.isEmpty() -> Toast.makeText(this@AboutActivity, R.string.restore_stickers_not_found, Toast.LENGTH_LONG).show()
+                    targets.size == 1 -> runStickerBackup(targets.first())
+                    else -> showStickerTargetChooser(targets) { chosen -> runStickerBackup(chosen) }
+                }
+            }
+        }
+    }
+
+    private fun runStickerBackup(target: StickerRestore.StickerTarget) {
+        binding.btnBackupStickersNow.isEnabled = false
+        Toast.makeText(this, "Criando backup completo das figurinhas e áudios...", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch(Dispatchers.IO) {
+            val prefs = PreferenceManager.getDefaultSharedPreferences(this@AboutActivity)
+            val outDir = MessageHistoryBackupManager.resolveTargetBackupDirectory(prefs)
+            val res = StickerRestore.backupAllStickersToZip(this@AboutActivity, target, outDir)
+            val safCopy = if (res.ok && res.zipFile != null) {
+                MessageHistoryBackupManager.copyZipToSafTreeIfNeeded(this@AboutActivity, res.zipFile)
+            } else null
+            withContext(Dispatchers.Main) {
+                if (isDestroyed) return@withContext
+                binding.btnBackupStickersNow.isEnabled = true
+                val msg = if (res.ok && safCopy != null) "${res.message}\nCópia em: $safCopy" else res.message
+                Toast.makeText(this@AboutActivity, msg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun promptTargetAndRestoreStickersZip(uri: android.net.Uri) {
+        binding.btnRestoreStickersZip.isEnabled = false
+        lifecycleScope.launch(Dispatchers.IO) {
+            val targets = if (StickerRestore.isRootAvailable) StickerRestore.findTargets() else null
+            withContext(Dispatchers.Main) {
+                if (isDestroyed) return@withContext
+                binding.btnRestoreStickersZip.isEnabled = true
+                when {
+                    targets == null -> Toast.makeText(this@AboutActivity, R.string.restore_stickers_no_root, Toast.LENGTH_LONG).show()
+                    targets.isEmpty() -> Toast.makeText(this@AboutActivity, R.string.restore_stickers_not_found, Toast.LENGTH_LONG).show()
+                    targets.size == 1 -> confirmAndRunStickerZipRestore(targets.first(), uri)
+                    else -> showStickerTargetChooser(targets) { chosen -> confirmAndRunStickerZipRestore(chosen, uri) }
+                }
+            }
+        }
+    }
+
+    private fun confirmAndRunStickerZipRestore(target: StickerRestore.StickerTarget, uri: android.net.Uri) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Restaurar backup de figurinhas?")
+            .setMessage("O WhatsApp será fechado temporariamente para restaurar todas as figurinhas, áudios 🔊 e Favoritas deste arquivo.")
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton("Restaurar") { _, _ ->
+                binding.btnRestoreStickersZip.isEnabled = false
+                Toast.makeText(this, "Restaurando figurinhas e áudios...", Toast.LENGTH_SHORT).show()
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val stageFile = File(cacheDir, "sticker_restore_input.zip")
+                    val copied = runCatching {
+                        contentResolver.openInputStream(uri)?.use { input ->
+                            FileOutputStream(stageFile).use { output -> input.copyTo(output) }
+                        }
+                        stageFile.exists() && stageFile.length() > 0L
+                    }.getOrDefault(false)
+                    val res = if (copied) {
+                        StickerRestore.restoreAllStickersFromZip(this@AboutActivity, target, stageFile)
+                    } else {
+                        StickerRestore.RestoreZipResult(false, 0, 0, 0, "Não foi possível ler o arquivo ZIP selecionado.")
+                    }
+                    runCatching { stageFile.delete() }
+                    withContext(Dispatchers.Main) {
+                        if (isDestroyed) return@withContext
+                        binding.btnRestoreStickersZip.isEnabled = true
+                        Toast.makeText(this@AboutActivity, res.message, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun showStickerTargetChooser(
+        targets: List<StickerRestore.StickerTarget>,
+        onSelected: (StickerRestore.StickerTarget) -> Unit
+    ) {
+        val labels = targets.map { t ->
+            val pkg = if (t.packageName.endsWith(".w4b")) "WhatsApp Business" else "WhatsApp"
+            val who = listOfNotNull(t.name, t.phone).joinToString(" · ").ifBlank { "Conta principal" }
+            "$pkg — $who${if (t.isActive) " (Ativa)" else ""}"
+        }.toTypedArray()
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.restore_stickers_choose_account)
+            .setItems(labels) { _, which -> onSelected(targets[which]) }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
     }
 
     private fun notifyPrefsChanged() {

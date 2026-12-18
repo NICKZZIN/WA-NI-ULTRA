@@ -63,6 +63,9 @@
     <string name="imagequality_sum">Send images in HD quality, by default</string>
     <string name="downloadviewonce">Download View Once</string>
     <string name="downloadviewonce_sum">Show button to download view once media</string>
+    <string name="downloadviewonce_position">Download button position</string>
+    <string name="downloadviewonce_pos_viewer">Inside opened media (top bar)</string>
+    <string name="downloadviewonce_pos_bubble">On chat bubble (before opening)</string>
     <string name="separate_groups">Separate Groups</string>
     <string name="separate_groups_sum">Separate your chats by: Groups, Private Chats, Status, Calls, Communities</string>
     <string name="blueonreply">Send Blue Ticks upon Reply</string>
@@ -98,6 +101,7 @@
     <string name="cancel">Cancel</string>
     <string name="edited_history">Edited History</string>
     <string name="message_original">Original Message</string>
+    <string name="message_edited">Edited message</string>
     <string name="new_chat">New Chat</string>
     <string name="number_with_country_code">Number with country code</string>
     <string name="message">Message</string>

@@ -38,11 +38,7 @@ class MessageAdapter(
         val messageView = row.findViewById<TextView>(android.R.id.text1)
         messageView.textSize = 14f
         messageView.setTextColor(DesignUtils.getPrimaryTextColor())
-        messageView.text = if (position > 0) {
-            formatDiff(items[position - 1].message, message.message)
-        } else {
-            message.message
-        }
+        messageView.text = formatMessage(position)
 
         val timestampView = row.findViewById<TextView>(android.R.id.text2)
         timestampView.textSize = 12f
@@ -50,59 +46,103 @@ class MessageAdapter(
         timestampView.setTypeface(null, Typeface.ITALIC)
         timestampView.setTextColor(DesignUtils.getPrimaryTextColor())
         timestampView.text = if (message.timestamp == 0L) {
-            context.getString(R.string.message_original)
+            "(${context.getString(R.string.message_original)})"
         } else {
-            "✏️ ${Utils.getDateTimeFromMillis(message.timestamp)}"
+            "✏️ (${context.getString(R.string.message_edited)}: ${Utils.getDateTimeFromMillis(message.timestamp)})"
         }
         return row
     }
 
-    private fun formatDiff(oldText: String, newText: String): CharSequence {
-        val chunks = EditHistoryDiff.compute(oldText, newText)
-        if (chunks.isEmpty()) return newText
-        val builder = SpannableStringBuilder()
-        for (chunk in chunks) {
-            val start = builder.length
-            builder.append(chunk.text)
-            val end = builder.length
-            when (chunk.type) {
-                EditHistoryDiff.Type.REMOVED -> {
+    private fun formatMessage(position: Int): CharSequence {
+        val currentText = items[position].message
+        if (currentText.isEmpty()) return currentText
+
+        val states = ByteArray(currentText.length)
+
+        // Marca em verde o que foi adicionado/corrigido em relação à versão anterior
+        if (position > 0) {
+            val prevChunks = EditHistoryDiff.compute(items[position - 1].message, currentText)
+            var cursor = 0
+            for (chunk in prevChunks) {
+                when (chunk.type) {
+                    EditHistoryDiff.Type.UNCHANGED -> cursor += chunk.text.length
+                    EditHistoryDiff.Type.ADDED -> {
+                        val end = (cursor + chunk.text.length).coerceAtMost(currentText.length)
+                        for (i in cursor until end) states[i] = STATE_ADDED
+                        cursor = end
+                    }
+                    EditHistoryDiff.Type.REMOVED -> Unit
+                }
+            }
+        }
+
+        // Marca em vermelho riscado o que foi removido/alterado na próxima edição
+        if (position < items.lastIndex) {
+            val nextChunks = EditHistoryDiff.compute(currentText, items[position + 1].message)
+            var cursor = 0
+            for (chunk in nextChunks) {
+                when (chunk.type) {
+                    EditHistoryDiff.Type.UNCHANGED -> cursor += chunk.text.length
+                    EditHistoryDiff.Type.REMOVED -> {
+                        val end = (cursor + chunk.text.length).coerceAtMost(currentText.length)
+                        for (i in cursor until end) states[i] = STATE_REMOVED
+                        cursor = end
+                    }
+                    EditHistoryDiff.Type.ADDED -> Unit
+                }
+            }
+        }
+
+        val builder = SpannableStringBuilder(currentText)
+        var i = 0
+        while (i < states.size) {
+            val state = states[i]
+            if (state == STATE_NORMAL) {
+                i++
+                continue
+            }
+            var j = i + 1
+            while (j < states.size && states[j] == state) j++
+            when (state) {
+                STATE_REMOVED -> {
                     builder.setSpan(
                         ForegroundColorSpan(COLOR_REMOVED),
-                        start,
-                        end,
+                        i,
+                        j,
                         Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
                     )
                     builder.setSpan(
                         StrikethroughSpan(),
-                        start,
-                        end,
+                        i,
+                        j,
                         Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
                     )
                 }
 
-                EditHistoryDiff.Type.ADDED -> {
+                STATE_ADDED -> {
                     builder.setSpan(
                         ForegroundColorSpan(COLOR_ADDED),
-                        start,
-                        end,
+                        i,
+                        j,
                         Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
                     )
                     builder.setSpan(
                         StyleSpan(Typeface.BOLD),
-                        start,
-                        end,
+                        i,
+                        j,
                         Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
                     )
                 }
-
-                EditHistoryDiff.Type.UNCHANGED -> Unit
             }
+            i = j
         }
         return builder
     }
 
     companion object {
+        private const val STATE_NORMAL: Byte = 0
+        private const val STATE_ADDED: Byte = 1
+        private const val STATE_REMOVED: Byte = 2
         private val COLOR_REMOVED = Color.parseColor("#E53935")
         private val COLOR_ADDED = Color.parseColor("#43A047")
     }

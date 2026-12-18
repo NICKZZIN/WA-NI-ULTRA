@@ -130,6 +130,15 @@ class MainActivity : BaseActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         intent ?: return
 
+        val updateUrl = intent.getStringExtra("open_update_url")
+        if (!updateUrl.isNullOrBlank()) {
+            val updateVer = intent.getStringExtra("open_update_version").orEmpty()
+            intent.removeExtra("open_update_url")
+            intent.removeExtra("open_update_version")
+            com.wmods.wppenhacer.utils.ApkUpdater.startUpdateFlow(this, updateUrl, updateVer)
+            return
+        }
+
         if (intent.action == Intent.ACTION_VIEW && intent.data != null) {
             val incomingUri = intent.data!!
             intent.data = null

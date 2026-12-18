@@ -33,6 +33,15 @@
             app:summary="@string/downloadviewonce_sum"
             app:title="@string/downloadviewonce" />
 
+        <ListPreference
+            android:defaultValue="viewer"
+            android:entries="@array/downloadviewonce_position_entries"
+            android:entryValues="@array/downloadviewonce_position_values"
+            app:dependency="downloadviewonce"
+            app:key="downloadviewonce_position"
+            app:title="@string/downloadviewonce_position"
+            app:useSimpleSummaryProvider="true" />
+
         <rikka.material.preference.MaterialSwitchPreference
             app:key="downloadvideonote"
             app:summary="@string/downloadvideonote_sum"

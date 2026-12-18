@@ -413,11 +413,15 @@ class HomeFragment : BaseFragment() {
             .setTitle(R.string.update_dialog_title)
             .setMessage(markwon.toMarkdown(md))
             .setNegativeButton(R.string.cancel, null)
-            .setNeutralButton("GitHub") { _, _ ->
+            .setNeutralButton("Ver Release") { _, _ ->
                 Utils.openLink(act, info.releasePageUrl)
             }
-            .setPositiveButton(R.string.update_now) { _, _ ->
-                Utils.openLink(act, info.downloadUrl)
+            .setPositiveButton("Baixar e Instalar") { _, _ ->
+                com.wmods.wppenhacer.utils.ApkUpdater.startUpdateFlow(
+                    act,
+                    info.downloadUrl,
+                    info.versionLabel
+                )
             }
             .show()
     }

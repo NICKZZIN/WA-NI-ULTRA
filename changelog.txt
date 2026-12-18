@@ -1,3 +1,31 @@
+[WA-NI-ULTRA 1.9.8]
+
+[ANIMATED STICKER PREVIEW FIX, FULL STICKERS/AUDIO BACKUP & IN-APP ROOT UPDATER]
+* Fixed animated & sound sticker preview appearing blank inside the "Enviar figurinha" confirmation dialog (`Stickers.kt`):
+  - Now safely clones supported drawables or captures a guaranteed visible snapshot from `stickerView` (`96dp FIT_CENTER`) so static, animated video, sound, and Lottie stickers always render cleanly
+* Fixed "Restaurar figurinhas" (`StickerRestore.kt`) and added complete Sticker & Sound-Sticker Backup/Restore (`.zip`) in App Settings (`AboutActivity`):
+  - Replaced hardcoded `starred_stickers` column inserts with dynamic `PRAGMA table_info(starred_stickers)` column matching (fixing failures on WhatsApp 2.26.47/48) and fixed multi-line `base64` header parsing
+  - Added full `.zip` backup & restore via Root covering all `.webp`/`.was` stickers, all sound-sticker `.opus` audio files (`files/Stickers/sounds/`), and `stickers.db` (`starred_stickers`), restoring exact WhatsApp UID:GID ownership and permissions
+* Added direct in-app APK Download & Install (`ApkUpdater.kt`, `HomeFragment.kt`, `UpdateChecker.kt`, `MainActivity.kt`, `AboutActivity.kt`):
+  - Update dialog now includes both **Ver Release** (GitHub) and **Baixar e Instalar** (live progress bar directly inside the app)
+  - Supports automatic direct installation via Root (`cat apk | pm install -r -d -S <size>`, SELinux-safe on Android 14–16) or manual Android installer (`FileProvider`), prompting on first use and configurable anytime in App Settings
+* Improved Edit History readability (`MessageAdapter.kt`):
+  - Separated diff highlights across versions: characters removed/replaced now appear in red strikethrough on the original/previous message, while corrections/additions appear cleanly in green bold on the edited message, with clearer `(Mensagem Original)` and `✏️ (Mensagem editada: ...)` labels
+* Added selectable View Once download button position (`DownloadViewOnce.kt`, `fragment_media.xml`):
+  - New **Posição do botão de download** selector (`downloadviewonce_position`) lets the user switch exclusively between **Dentro da mídia aberta (barra superior)** (default) or **Na bolha do chat (antes de abrir)** (top-right corner above the timestamp, saving without opening the media)
+
+[WA-NI-ULTRA 1.9.7]
+
+[FASTER COLD START, E2EE RETRY STABILITY & OPENED-ALBUM MULTI-SELECTION FIX]
+* Eliminated cold-start stalls and improved E2EE delivery reliability ("Aguardando mensagem" on recipients):
+  - Prioritized native WhatsApp sticker delivery (`sendStickerBubble`) for silent stickers (`/fig`, `/s`, `Figurinha`), giving 0ms cold start without waking Node.js and using WhatsApp's primary Signal session (falling back seamlessly to Baileys only when needed)
+  - Optimized `SoundStickerBotService.extractAssetAlwaysFresh` to validate via APK `longVersionCode`/`lastUpdateTime` instead of reading and hashing the entire 6.15 MB `daemon.bundle.cjs` into RAM on every wake
+  - Extended on-demand Baileys idle hibernation from 2 min to 4 min (`BOT_IDLE_MS = 240000` in `NodeBridge.cpp`) so the socket stays online longer to answer recipient Signal E2EE retries and doesn't hibernate mid-album selection
+  - Updated `scripts/soundbot/daemon.mjs` to use cached `wa_version.json` immediately on boot (background refresh) and register `installSoundStickerEncoder()` at socket startup
+* Fixed choking/missing items when opening an album (`MediaAlbumActivity`) and selecting newly arrived videos:
+  - Removed the `listOf(rawMediaItems.first())` truncation inside opened albums in `StickerBotFeature.kt` so multi-selecting newly arrived media processes every selected item
+  - Added immediate Baileys pre-wake on `Fig. c/ Som` tap (before queue wait), queue-position toast feedback (`📥 Adicionado à fila...`), and reduced per-item media poll ceiling (`45 -> 18`) to prevent single-thread queue stalls
+
 [WA-NI-ULTRA 1.9.6]
 
 [VIDEO STICKER SPEED & FRAME ORDER FIX]

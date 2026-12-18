@@ -2,6 +2,10 @@ package com.wmods.wppenhacer.xposed.features.others
 
 import android.content.SharedPreferences
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.Animatable
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
 import android.view.Gravity
 import android.view.View
 import android.widget.ImageView
@@ -78,6 +82,27 @@ class Stickers(classLoader: ClassLoader, preferences: SharedPreferences) :
         }
     }
 
+    private fun captureStickerPreviewBitmap(stickerView: ImageView, drawable: Drawable?, targetPx: Int): Bitmap? {
+        return runCatching {
+            val w = stickerView.width.takeIf { it > 0 }
+                ?: drawable?.intrinsicWidth?.takeIf { it > 0 }
+                ?: targetPx
+            val h = stickerView.height.takeIf { it > 0 }
+                ?: drawable?.intrinsicHeight?.takeIf { it > 0 }
+                ?: targetPx
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            if (stickerView.width > 0 && stickerView.height > 0) {
+                stickerView.draw(canvas)
+            } else if (drawable != null) {
+                val oldBounds = drawable.copyBounds()
+                drawable.setBounds(0, 0, w, h)
+                drawable.draw(canvas)
+                if (!oldBounds.isEmpty) drawable.bounds = oldBounds
+            }
+            bmp
+        }.getOrNull()
+    }
 
     private fun showAlertDialog(view: View) {
         val context = view.context
@@ -93,18 +118,40 @@ class Stickers(classLoader: ClassLoader, preferences: SharedPreferences) :
         val padding = Utils.dipToPixels(16)
         linearLayout.setPadding(padding, padding, padding, padding)
         val image = ImageView(context)
-        val size = Utils.dipToPixels(72)
+        val size = Utils.dipToPixels(96)
         val params = LinearLayout.LayoutParams(size, size)
         params.bottomMargin = padding
         image.layoutParams = params
-        image.setImageDrawable(stickerView.drawable)
+        image.scaleType = ImageView.ScaleType.FIT_CENTER
+
+        val srcDrawable = stickerView.drawable
+        if (srcDrawable is BitmapDrawable && srcDrawable.bitmap != null && !srcDrawable.bitmap.isRecycled) {
+            image.setImageBitmap(srcDrawable.bitmap)
+        } else {
+            // Animated WebP / sound / Lottie drawables in WhatsApp bind their Callback to stickerView
+            // and render blank if attached directly to a second ImageView. Clone when supported, or
+            // render a guaranteed visible snapshot from stickerView!
+            val cloned = runCatching { srcDrawable?.constantState?.newDrawable(context.resources)?.mutate() }.getOrNull()
+            if (cloned != null && cloned !is Animatable) {
+                image.setImageDrawable(cloned)
+            } else {
+                val snapshot = captureStickerPreviewBitmap(stickerView, srcDrawable, size)
+                if (snapshot != null) {
+                    image.setImageBitmap(snapshot)
+                } else if (cloned != null) {
+                    image.setImageDrawable(cloned)
+                    runCatching { (cloned as? Animatable)?.start() }
+                } else if (srcDrawable != null) {
+                    image.setImageDrawable(srcDrawable)
+                }
+            }
+        }
         linearLayout.addView(image)
 
         val text = TextView(context)
         text.text = context.getString(R.string.do_you_want_to_send_sticker)
         text.textAlignment = View.TEXT_ALIGNMENT_CENTER
         linearLayout.addView(text)
-
 
         dialog.setView(linearLayout)
         dialog.setPositiveButton(

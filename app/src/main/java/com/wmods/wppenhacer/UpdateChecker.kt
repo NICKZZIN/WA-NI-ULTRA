@@ -406,8 +406,26 @@ class UpdateChecker(private val mActivity: Activity) : Runnable {
                 WppCore.setPrivString("ignored_version", info.hash)
                 d.dismiss()
             }
-            dialog.setPositiveButton(Utils.getString(R.string.update_now)) { d, _ ->
-                Utils.openLink(mActivity, info.downloadUrl)
+            dialog.setNeutralButton("Ver Release") { d, _ ->
+                Utils.openLink(mActivity, info.releasePageUrl)
+                d.dismiss()
+            }
+            dialog.setPositiveButton("Baixar no App") { d, _ ->
+                val launched = runCatching {
+                    val launchIntent = mActivity.packageManager.getLaunchIntentForPackage(BuildConfig.APPLICATION_ID)
+                    if (launchIntent != null) {
+                        launchIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                        launchIntent.putExtra("open_update_url", info.downloadUrl)
+                        launchIntent.putExtra("open_update_version", info.versionLabel)
+                        mActivity.startActivity(launchIntent)
+                        true
+                    } else {
+                        false
+                    }
+                }.getOrDefault(false)
+                if (!launched) {
+                    Utils.openLink(mActivity, info.downloadUrl)
+                }
                 d.dismiss()
             }
             dialog.show()

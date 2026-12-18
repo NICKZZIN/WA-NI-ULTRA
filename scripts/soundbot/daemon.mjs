@@ -716,6 +716,16 @@ async function resolveBaileysVersion() {
     const persisted = await safeReadJson(VERSION_CACHE_FILE);
     if (Array.isArray(persisted?.version) && persisted.version.length === 3) {
       cachedWaVersion = persisted.version;
+      // Refresh version in background without delaying cold-start connection by up to 3.5s
+      void fetchLatestBaileysVersion()
+        .then(({ version }) => {
+          if (Array.isArray(version) && version.length === 3) {
+            cachedWaVersion = version;
+            return atomicWriteFileSyncDisk(VERSION_CACHE_FILE, JSON.stringify({ version })).catch(() => {});
+          }
+        })
+        .catch(() => {});
+      return cachedWaVersion;
     }
   } catch {}
 
@@ -791,6 +801,7 @@ async function connectWhatsApp({ freshSession = false } = {}) {
       return p;
     };
 
+    installSoundStickerEncoder();
     await ensureSentRetryDiskLoaded();
     const version = await resolveBaileysVersion();
     const current = makeWASocket({

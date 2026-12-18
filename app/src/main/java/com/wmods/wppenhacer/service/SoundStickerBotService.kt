@@ -111,7 +111,7 @@ class SoundStickerBotService : Service() {
                 return
             }
 
-            updateNotification("Conectado sob demanda · hiberna em 2 min sem uso")
+            updateNotification("Conectado sob demanda · hiberna em 4 min sem uso")
             sendBroadcast(Intent(ACTION_ENGINE_STATE_CHANGED))
 
             val args = arrayOf(
@@ -161,18 +161,21 @@ class SoundStickerBotService : Service() {
     }
 
     private fun extractAssetAlwaysFresh(assetPath: String, destFile: File) {
+        val prefs = getSharedPreferences("soundbot_internal", MODE_PRIVATE)
+        val apkStamp = runCatching {
+            val pi = packageManager.getPackageInfo(packageName, 0)
+            "${pi.longVersionCode}_${pi.lastUpdateTime}"
+        }.getOrDefault("unknown")
+        val savedStamp = prefs.getString("apk_stamp_$assetPath", null)
+        if (savedStamp == apkStamp && destFile.exists() && destFile.length() > 0L) {
+            return
+        }
         assets.open(assetPath).use { input ->
-            val bytes = input.readBytes()
-            val prefs = getSharedPreferences("soundbot_internal", MODE_PRIVATE)
-            val curHash = bytes.contentHashCode()
-            val lastHash = prefs.getInt("size_hash_$assetPath", 0)
-            if (!destFile.exists() || destFile.length() != bytes.size.toLong() || lastHash != curHash) {
-                val tmp = File(destFile.parentFile, "${destFile.name}.tmp")
-                tmp.writeBytes(bytes)
-                if (destFile.exists()) destFile.delete()
-                tmp.renameTo(destFile)
-                prefs.edit().putInt("size_hash_$assetPath", curHash).commit()
-            }
+            val tmp = File(destFile.parentFile, "${destFile.name}.tmp")
+            tmp.outputStream().use { out -> input.copyTo(out) }
+            if (destFile.exists()) destFile.delete()
+            tmp.renameTo(destFile)
+            prefs.edit().putString("apk_stamp_$assetPath", apkStamp).commit()
         }
     }
 

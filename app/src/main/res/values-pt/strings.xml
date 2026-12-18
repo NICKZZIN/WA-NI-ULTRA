@@ -61,6 +61,9 @@
     <string name="imagequality_sum">Envie imagens em qualidade HD</string>
     <string name="downloadviewonce">Baixar visualização única</string>
     <string name="downloadviewonce_sum">Mostre uma opção para baixar a visualização única</string>
+    <string name="downloadviewonce_position">Posição do botão de download</string>
+    <string name="downloadviewonce_pos_viewer">Dentro da mídia aberta (barra superior)</string>
+    <string name="downloadviewonce_pos_bubble">Na bolha do chat (antes de abrir)</string>
     <string name="separate_groups">Grupos separados</string>
     <string name="separate_groups_sum">Separe suas conversas por: Grupos, Conversas privadas, Atualizações, Ligações e Comunidades.</string>
     <string name="blueonreply">Enviar marca azul ao responder</string>
@@ -95,7 +98,8 @@
     <string name="activate">Ativar</string>
     <string name="cancel">Cancelar</string>
     <string name="edited_history">Histórico de edição</string>
-    <string name="message_original">Mensagem original</string>
+    <string name="message_original">Mensagem Original</string>
+    <string name="message_edited">Mensagem editada</string>
     <string name="new_chat">Nova conversa</string>
     <string name="number_with_country_code">DDD + n° do telefone</string>
     <string name="message">Mensagem</string>
