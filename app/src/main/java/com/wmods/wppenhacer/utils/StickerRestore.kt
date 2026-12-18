@@ -248,8 +248,8 @@ object StickerRestore {
     }
 
     /**
-     * Creates a complete ZIP backup of ALL stickers (`.webp`, `.was`), ALL sound-sticker audio
-     * files (`files/Stickers/sounds/*.opus` / `.ogg`), and a clean snapshot of `stickers.db`.
+     * Creates a complete ZIP backup of ALL stickers (.webp, .was), ALL sound-sticker audio
+     * files (in files/Stickers/sounds/), and a clean snapshot of stickers.db.
      */
     fun backupAllStickersToZip(
         context: Context,

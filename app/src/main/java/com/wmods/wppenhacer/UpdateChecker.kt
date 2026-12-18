@@ -406,10 +406,6 @@ class UpdateChecker(private val mActivity: Activity) : Runnable {
                 WppCore.setPrivString("ignored_version", info.hash)
                 d.dismiss()
             }
-            dialog.setNeutralButton("Ver Release") { d, _ ->
-                Utils.openLink(mActivity, info.releasePageUrl)
-                d.dismiss()
-            }
             dialog.setPositiveButton("Baixar no App") { d, _ ->
                 val launched = runCatching {
                     val launchIntent = mActivity.packageManager.getLaunchIntentForPackage(BuildConfig.APPLICATION_ID)
