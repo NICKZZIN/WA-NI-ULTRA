@@ -4,7 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "webp/encode.h"
@@ -395,31 +397,128 @@ static bool encodeCachedTier(
     const int inner = (tier.innerSide >= 64 && tier.innerSide < W) ? (tier.innerSide & ~1) : W;
 
     if (!ctx->hasAlpha) {
-        // Direct YUV420 WebPEncode + WebPMux (100% matching NICKZZAP's `ffmpeg -vcodec libwebp`)
+        // Direct YUV420 WebPEncode + WebPMux with multi-threaded batch encoding (up to 4 cores) + instant early-abort
         WebPConfig config;
         if (!WebPConfigPreset(&config, WEBP_PRESET_DEFAULT, tier.quality)) return false;
         config.method = methodLevel < 0 ? 0 : (methodLevel > 6 ? 6 : methodLevel);
-        config.thread_level = 1;
+        config.thread_level = 0; // Frame-level parallelism across std::thread workers scales far better than internal thread_level
         config.alpha_compression = 0;
         if (!WebPValidateConfig(&config)) return false;
 
         const size_t ySize = static_cast<size_t>(W) * H;
         const size_t uvSize = ySize >> 2;
-        std::vector<uint8_t> rawBuf(ySize + uvSize * 2);
-        std::vector<uint8_t> encYuvBuf(ySize + uvSize * 2);
-
+        const size_t yuvFrameBytes = ySize + uvSize * 2;
         const int innerUv = inner >> 1;
+
+        std::vector<uint8_t> rawBuf(yuvFrameBytes);
         std::vector<uint8_t> smallY(static_cast<size_t>(inner) * inner);
         std::vector<uint8_t> smallU(static_cast<size_t>(innerUv) * innerUv);
         std::vector<uint8_t> smallV(static_cast<size_t>(innerUv) * innerUv);
-
         std::vector<uint8_t> prevY, prevU, prevV;
         std::vector<uint8_t> scratchY, scratchU, scratchV;
 
+        const unsigned hwThreads = std::thread::hardware_concurrency();
+        const size_t numWorkers = [&]() -> size_t {
+            if (hwThreads == 0) return 4;
+            if (hwThreads <= 2) return hwThreads;
+            if (hwThreads <= 4) return hwThreads - 1;
+            const size_t scaled = static_cast<size_t>((hwThreads * 3 + 1) / 4);
+            return scaled < 4 ? 4 : (scaled > 10 ? 10 : scaled);
+        }();
+        const size_t batchCap = (numWorkers * 2 > 16) ? 16 : (numWorkers * 2); // Adaptive batch (capped at 16 frames ~6 MB RAM)
+
+        struct PreparedFrame {
+            std::vector<uint8_t> yuv;
+            int durationMs = 33;
+        };
+        std::vector<PreparedFrame> batch(batchCap);
+        for (auto& pf : batch) pf.yuv.resize(yuvFrameBytes);
+
         std::vector<PendingAnmfChunk> chunks;
         chunks.reserve(pickedIndices.size());
-        size_t runningTotalBytes = 64; // RIFF + VP8X + ANIM header
+        std::atomic<size_t> runningTotalBytes(64); // RIFF + VP8X + ANIM header
+        const size_t abortLimit = static_cast<size_t>(budgetBytes + 4096);
 
+        auto flushBatch = [&](size_t count) -> bool {
+            if (count == 0) return true;
+            std::vector<PendingAnmfChunk> batchOut(count);
+            std::atomic<bool> failed(false);
+            std::atomic<bool> aborted(false);
+
+            auto encodeSlice = [&](size_t startIdx, size_t endIdx) {
+                for (size_t k = startIdx; k < endIdx; ++k) {
+                    if (failed.load(std::memory_order_relaxed) || aborted.load(std::memory_order_relaxed)) return;
+                    uint8_t* fY = batch[k].yuv.data();
+                    uint8_t* fU = fY + ySize;
+                    uint8_t* fV = fU + uvSize;
+
+                    WebPPicture pic;
+                    if (!WebPPictureInit(&pic)) {
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    pic.use_argb = 0;
+                    pic.colorspace = WEBP_YUV420;
+                    pic.width = W;
+                    pic.height = H;
+                    pic.y = fY;
+                    pic.u = fU;
+                    pic.v = fV;
+                    pic.y_stride = W;
+                    pic.uv_stride = W >> 1;
+
+                    WebPMemoryWriter writer;
+                    WebPMemoryWriterInit(&writer);
+                    pic.writer = WebPMemoryWrite;
+                    pic.custom_ptr = &writer;
+
+                    const int ok = WebPEncode(&config, &pic);
+                    if (!ok || !writer.mem || writer.size == 0) {
+                        WebPMemoryWriterClear(&writer);
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    batchOut[k].bytes = writer.mem;
+                    batchOut[k].size = writer.size;
+                    batchOut[k].durationMs = batch[k].durationMs;
+
+                    const size_t newTotal = runningTotalBytes.fetch_add(writer.size + 24, std::memory_order_relaxed) + writer.size + 24;
+                    if (enforceEarlyAbort && newTotal > abortLimit) {
+                        aborted.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            };
+
+            if (numWorkers <= 1 || count == 1) {
+                encodeSlice(0, count);
+            } else {
+                const size_t workersToUse = count < numWorkers ? count : numWorkers;
+                std::vector<std::thread> threads;
+                threads.reserve(workersToUse - 1);
+                const size_t perWorker = (count + workersToUse - 1) / workersToUse;
+                for (size_t w = 1; w < workersToUse; ++w) {
+                    const size_t s = w * perWorker;
+                    const size_t e = (s + perWorker < count) ? (s + perWorker) : count;
+                    if (s < e) {
+                        threads.emplace_back(encodeSlice, s, e);
+                    }
+                }
+                encodeSlice(0, perWorker < count ? perWorker : count);
+                for (auto& t : threads) t.join();
+            }
+
+            if (failed.load() || aborted.load()) {
+                freePendingChunks(batchOut);
+                return false;
+            }
+            for (auto& c : batchOut) {
+                chunks.push_back(c);
+            }
+            return true;
+        };
+
+        size_t batchCount = 0;
         for (size_t j = 0; j < pickedIndices.size(); ++j) {
             const int frameIdx = pickedIndices[j];
             const int durMs = pickedDurations[j];
@@ -436,11 +535,11 @@ static bool encodeCachedTier(
             uint8_t* srcY = rawBuf.data();
             uint8_t* srcU = srcY + ySize;
             uint8_t* srcV = srcU + uvSize;
-
-            uint8_t* finalY = srcY;
-            uint8_t* finalU = srcU;
-            uint8_t* finalV = srcV;
             int changedLuma = 1;
+
+            uint8_t* dstY = batch[batchCount].yuv.data();
+            uint8_t* dstU = dstY + ySize;
+            uint8_t* dstV = dstU + uvSize;
 
             if (inner < W) {
                 areaDownscalePlane(srcY, W, H, smallY.data(), inner, inner);
@@ -453,61 +552,42 @@ static bool encodeCachedTier(
                     hqdn3dPlane(smallV.data(), innerUv, innerUv, 8, 3, 7, prevV, scratchV);
                 }
 
-                finalY = encYuvBuf.data();
-                finalU = finalY + ySize;
-                finalV = finalU + uvSize;
-                bilinearUpscalePlane(smallY.data(), inner, inner, finalY, W, H);
-                bilinearUpscalePlane(smallU.data(), innerUv, innerUv, finalU, W >> 1, H >> 1);
-                bilinearUpscalePlane(smallV.data(), innerUv, innerUv, finalV, W >> 1, H >> 1);
-            } else if (tier.denoise) {
-                changedLuma = hqdn3dPlane(srcY, W, H, 10, 3, 8, prevY, scratchY);
-                hqdn3dPlane(srcU, W >> 1, H >> 1, 8, 3, 7, prevU, scratchU);
-                hqdn3dPlane(srcV, W >> 1, H >> 1, 8, 3, 7, prevV, scratchV);
+                bilinearUpscalePlane(smallY.data(), inner, inner, dstY, W, H);
+                bilinearUpscalePlane(smallU.data(), innerUv, innerUv, dstU, W >> 1, H >> 1);
+                bilinearUpscalePlane(smallV.data(), innerUv, innerUv, dstV, W >> 1, H >> 1);
+            } else {
+                if (tier.denoise) {
+                    changedLuma = hqdn3dPlane(srcY, W, H, 10, 3, 8, prevY, scratchY);
+                    hqdn3dPlane(srcU, W >> 1, H >> 1, 8, 3, 7, prevU, scratchU);
+                    hqdn3dPlane(srcV, W >> 1, H >> 1, 8, 3, 7, prevV, scratchV);
+                }
+                memcpy(dstY, rawBuf.data(), yuvFrameBytes);
             }
 
             // Merge 100% static consecutive frames (0 bytes!) while preserving >= 2 frames total
-            if (tier.denoise && changedLuma == 0 && chunks.size() >= 2 &&
-                chunks.back().durationMs + durMs <= 2500) {
-                chunks.back().durationMs += durMs;
-                continue;
+            const size_t totalQueued = chunks.size() + batchCount;
+            if (tier.denoise && changedLuma == 0 && totalQueued >= 2) {
+                if (batchCount > 0 && batch[batchCount - 1].durationMs + durMs <= 2500) {
+                    batch[batchCount - 1].durationMs += durMs;
+                    continue;
+                } else if (batchCount == 0 && !chunks.empty() && chunks.back().durationMs + durMs <= 2500) {
+                    chunks.back().durationMs += durMs;
+                    continue;
+                }
             }
 
-            WebPPicture pic;
-            if (!WebPPictureInit(&pic)) {
-                freePendingChunks(chunks);
-                return false;
+            batch[batchCount].durationMs = durMs;
+            batchCount++;
+            if (batchCount == batchCap) {
+                if (!flushBatch(batchCount)) {
+                    freePendingChunks(chunks);
+                    return false;
+                }
+                batchCount = 0;
             }
-            pic.use_argb = 0;
-            pic.colorspace = WEBP_YUV420;
-            pic.width = W;
-            pic.height = H;
-            pic.y = finalY;
-            pic.u = finalU;
-            pic.v = finalV;
-            pic.y_stride = W;
-            pic.uv_stride = W >> 1;
-
-            WebPMemoryWriter writer;
-            WebPMemoryWriterInit(&writer);
-            pic.writer = WebPMemoryWrite;
-            pic.custom_ptr = &writer;
-
-            const int ok = WebPEncode(&config, &pic);
-            if (!ok || !writer.mem || writer.size == 0) {
-                WebPMemoryWriterClear(&writer);
-                freePendingChunks(chunks);
-                return false;
-            }
-
-            PendingAnmfChunk chunk;
-            chunk.bytes = writer.mem; // transfer ownership (freed via WebPFree)
-            chunk.size = writer.size;
-            chunk.durationMs = durMs;
-            chunks.push_back(chunk);
-
-            runningTotalBytes += writer.size + 24;
-            if (enforceEarlyAbort && runningTotalBytes > static_cast<size_t>(budgetBytes + 4096)) {
-                // Early abort! Saves ~80% CPU time on oversized high-quality probes
+        }
+        if (batchCount > 0) {
+            if (!flushBatch(batchCount)) {
                 freePendingChunks(chunks);
                 return false;
             }
@@ -826,11 +906,11 @@ Java_com_wmods_wppenhacer_utils_NativeWebpBridge_nativeCacheEncodeBestWebp(
     int lo = 0;
     int hi = kNumNickzzapTiers - 1;
 
-    // Exact NICKZZAP binary-search strategy (`sticker_maker.rs:997-1035`) with early-abort!
-    if (durationSecs <= 12.0f) {
+    // Exact NICKZZAP binary-search strategy (`sticker_maker.rs:997-1035`) with method=2 + 4-thread parallel encode!
+    if (durationSecs <= 8.0f) {
         WebPData firstTry;
         int firstFrames = 0;
-        if (encodeCachedTier(ctx, kNickzzapTiers[0], 3, totalClipMs, payloadBudgetBytes, true, &firstTry, &firstFrames) &&
+        if (encodeCachedTier(ctx, kNickzzapTiers[0], 2, totalClipMs, payloadBudgetBytes, true, &firstTry, &firstFrames) &&
             firstTry.size <= static_cast<size_t>(payloadBudgetBytes)) {
             bestData = firstTry;
             bestFps = kNickzzapTiers[0].fps;
@@ -850,7 +930,7 @@ Java_com_wmods_wppenhacer_utils_NativeWebpBridge_nativeCacheEncodeBestWebp(
         const bool fits = encodeCachedTier(
             ctx,
             kNickzzapTiers[mid],
-            3,
+            2,
             totalClipMs,
             payloadBudgetBytes,
             true,

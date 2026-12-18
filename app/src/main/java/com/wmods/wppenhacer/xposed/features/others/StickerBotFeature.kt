@@ -251,6 +251,15 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
     @Volatile
     private var readOnlyMsgStoreFallback: SQLiteDatabase? = null
 
+    private fun captureLiveMsgStoreDb(db: SQLiteDatabase) {
+        liveMsgStoreDb = db
+        val ro = readOnlyMsgStoreFallback
+        if (ro != null && ro !== db) {
+            readOnlyMsgStoreFallback = null
+            runCatching { if (ro.isOpen) ro.close() }
+        }
+    }
+
     private fun getActiveMsgStoreDb(preferred: SQLiteDatabase? = null): SQLiteDatabase? {
         preferred?.takeIf { it.isOpen }?.let { return it }
         liveMsgStoreDb?.takeIf { it.isOpen }?.let { return it }
@@ -264,7 +273,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                     SQLiteDatabase.openDatabase(
                         dbFile.absolutePath,
                         null,
-                        SQLiteDatabase.OPEN_READONLY
+                        SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
                     ).also { readOnlyMsgStoreFallback = it }
                 } else {
                     null
@@ -472,7 +481,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                     return@after
                 }
                 if (path.endsWith("/msgstore.db")) {
-                    liveMsgStoreDb = db
+                    captureLiveMsgStoreDb(db)
                 }
                 if (!isBotEnabled() || !path.endsWith("/msgstore.db")) return@after
                 val rowId = (result as? Number)?.toLong() ?: return@after
@@ -513,7 +522,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 val db = instance as? SQLiteDatabase ?: return@after
                 val path = db.path ?: return@after
                 if (path.endsWith("/msgstore.db")) {
-                    liveMsgStoreDb = db
+                    captureLiveMsgStoreDb(db)
                 }
                 if (!isBotEnabled() || !path.endsWith("/msgstore.db")) return@after
                 val table = args.getOrNull(0) as? String ?: return@after
@@ -1864,7 +1873,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
     }
 
     private fun ensureBotEngineAwake(app: Context): Pair<Boolean, SoundBotClient.StatusResult?> {
-        var st = SoundBotClient.getStatus(800)
+        var st = SoundBotClient.getStatus(400)
         var hasSaved = st != null && st.state != "waiting_pair" && st.state != "logged_out"
         if (st == null) {
             val (savedOnDisk, started) = requestWakeViaHookProvider(app, force = false)
@@ -1873,17 +1882,17 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 return Pair(false, null)
             }
             StickerBotConsole.emitFromXposed(app, "Acordando motor sob demanda (hiberna sozinho após o envio)...")
-            for (waitStep in 1..24) {
-                Thread.sleep(450L)
-                st = SoundBotClient.getStatus(800)
+            for (waitStep in 1..60) {
+                Thread.sleep(150L)
+                st = SoundBotClient.getStatus(400)
                 if (st != null && st.state != "starting") break
             }
         }
         if (st != null && (st.state == "connecting" || st.state == "hibernating" || st.state == "starting")) {
             SoundBotClient.pokeNetwork()
-            for (waitStep in 1..20) {
-                Thread.sleep(450L)
-                st = SoundBotClient.getStatus(800)
+            for (waitStep in 1..50) {
+                Thread.sleep(150L)
+                st = SoundBotClient.getStatus(400)
                 if (st?.state == "connected" || st?.state == "waiting_pair" || st?.state == "logged_out") break
             }
         }
@@ -3092,7 +3101,11 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
         var quotedTimestamp = 0L
         var preExpandedQuotedAlbum: List<AlbumRowMeta> = emptyList()
 
-        val quoteAttempts = if (messageType == 0) 14 else 3
+        val quoteAttempts = when {
+            messageType == 0 -> 14
+            wantSound -> 2
+            else -> 1
+        }
         for (qTry in 1..quoteAttempts) {
             val queriedWithType = runCatching {
                 db.rawQuery(
@@ -3120,7 +3133,7 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 }
             }
             if (!quotedKeyId.isNullOrBlank()) break
-            if (qTry < quoteAttempts) Thread.sleep(200L)
+            if (qTry < quoteAttempts) Thread.sleep(if (messageType == 0) 140L else 100L)
         }
 
         if (!quotedKeyId.isNullOrBlank()) {
@@ -3232,8 +3245,8 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
                 val result = ArrayList<ResolvedMediaPair>()
                 result.add(buildMediaPair(ownFile, messageType, separateAudio, messageRowId))
 
-                // Wait dynamically while WhatsApp finishes inserting uncaptioned sibling rows for 2..150-item outgoing albums!
-                Thread.sleep(500L)
+                // Brief yield so WhatsApp finishes inserting uncaptioned sibling rows for 2..150-item outgoing albums
+                Thread.sleep(180L)
                 var forwardSiblings = expandAlbumCluster(
                     db = db,
                     chatRowId = chatRowId,
@@ -3544,6 +3557,17 @@ class StickerBotFeature(classLoader: ClassLoader, preferences: SharedPreferences
 
         // 3. Parent Album container row (`message_type` not in 0/1/2/3/13/20, e.g. 73/83 "2 fotos", "3 fotos", "100 mídias")
         //    OR outgoing captioned 2+ gallery batch (`forwardOnly == true`)
+        // Fast-path: when `!forwardOnly`, regular visual/text messages never expand via window scan — skip the 700-row query!
+        if (!forwardOnly) {
+            val anchorType = runCatching {
+                db.rawQuery(
+                    "SELECT message_type FROM message WHERE _id = ? LIMIT 1",
+                    arrayOf(anchorRowId.toString())
+                ).use { c -> if (c.moveToFirst()) c.getInt(0) else -1 }
+            }.getOrDefault(-1)
+            if (anchorType in setOf(0, 1, 2, 3, 9, 13, 20, 82)) return emptyList()
+        }
+
         val minId = if (forwardOnly) anchorRowId else (anchorRowId - 350L).coerceAtLeast(1L)
         val maxId = anchorRowId + 350L
         val rows = queryAlbumWindowRows(db, chatRowId, minId, maxId)

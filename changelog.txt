@@ -1,3 +1,13 @@
+[WA-NI-ULTRA 1.9.5]
+
+[UI LAG FIX & ADAPTIVE MULTI-THREADED STICKER ENCODER]
+* Fixed severe WhatsApp UI freezing while typing and scrolling introduced in v1.9.3/v1.9.4:
+  - Removed the global `FrameLayout.onMeasure` hook and per-frame `ViewTreeObserver.OnPreDrawListener` loop in `Others.kt`, replacing them with a lightweight `OnHierarchyChangeListener` + debounced top-header sync (only checking header slots before the first `contact_row_container`) and O(1) ID-gated `ViewHookDispatcher` callbacks
+  - Removed runtime `getResourceEntryName(view.id)` lookups inside `HideChat.kt` by pre-resolving archived row resource IDs once at startup
+* Dramatically sped up static, animated, and sound sticker creation while keeping full 512×512 quality and 2–3 item album support:
+  - Parallelized native YUV420 `WebPEncode` in `WebpNativeBridge.cpp` with adaptive device-aware worker threads (~75% of CPU cores, capped at 10 threads and 16-frame batches) + `method = 2` in binary search
+  - Closed the `OPEN_READONLY` `msgstore.db` fallback automatically once `liveMsgStoreDb` is captured, skipped the 700-row window scan on single-media replies, and reduced unnecessary resolution/wake sleeps in `StickerBotFeature.kt`
+
 [WA-NI-ULTRA 1.9.4]
 
 [HOME HEADER 0x0 COLLAPSE & 2-3 ITEM ALBUM FIX]

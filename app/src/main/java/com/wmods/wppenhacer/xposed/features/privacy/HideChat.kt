@@ -28,6 +28,7 @@ class HideChat(loader: ClassLoader, preferences: SharedPreferences) : Feature(lo
 
     override fun doHook() {
         if (xprefs.getString("typearchive", "0") == "0") return
+        initArchivedRowIds()
 
         val loadArchiveChatClass = Unobfuscator.loadArchiveChatClass(classLoader)
         val archivePreviewClass = runCatching {
@@ -161,20 +162,35 @@ class HideChat(loader: ClassLoader, preferences: SharedPreferences) : Feature(lo
         }.getOrNull()
     }
 
+    private var archivedRowIds: IntArray = IntArray(0)
+
+    private fun initArchivedRowIds() {
+        val ids = listOf(
+            Utils.getID("archived_row", "id"),
+            Utils.getID("archive_row", "id"),
+            Utils.getID("conversations_archived_row", "id"),
+            Utils.getID("conversations_archive_header", "id")
+        ).filter { it > 0 }
+        archivedRowIds = ids.toIntArray()
+    }
+
     private fun isArchivedRowView(view: View?, archivePreviewClass: Class<*>?): Boolean {
         if (view == null) return false
-        if (view is HideView || collapsedArchiveViews.containsKey(view)) return true
-        val clsName = view.javaClass.name
+        if (view is HideView) return true
+        val vid = view.id
+        var matchesArchiveId = false
+        if (vid > 0) {
+            for (id in archivedRowIds) {
+                if (vid == id) {
+                    matchesArchiveId = true
+                    break
+                }
+            }
+        }
         val matchesArchiveClass = (archivePreviewClass != null && archivePreviewClass.isInstance(view)) ||
-            clsName.contains("ArchivePreview", ignoreCase = true) ||
-            clsName.contains("ArchiveHeader", ignoreCase = true)
-        val matchesArchiveId = view.id > 0 && runCatching {
-            val entry = view.resources.getResourceEntryName(view.id)
-            entry == "archived_row" ||
-                entry == "archive_row" ||
-                entry == "conversations_archived_row" ||
-                entry == "conversations_archive_header"
-        }.getOrDefault(false)
+            (archivePreviewClass == null && view.javaClass.simpleName.let {
+                it.contains("ArchivePreview", ignoreCase = true) || it.contains("ArchiveHeader", ignoreCase = true)
+            })
 
         if (matchesArchiveClass || matchesArchiveId) {
             val act = unwrapActivity(view.context)
@@ -183,7 +199,7 @@ class HideChat(loader: ClassLoader, preferences: SharedPreferences) : Feature(lo
                 return true
             }
         }
-        return false
+        return collapsedArchiveViews.containsKey(view)
     }
 
     private fun unwrapActivity(context: Context?): Activity? {
