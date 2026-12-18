@@ -69,6 +69,11 @@ add_library(
     WebpNativeBridge.cpp
 )
 
+target_compile_options(audio_opus_converter PRIVATE -O3 -fvisibility=hidden)
+if(ANDROID_ABI STREQUAL "armeabi-v7a")
+    target_compile_options(audio_opus_converter PRIVATE -mfpu=neon)
+endif()
+
 target_link_libraries(
     audio_opus_converter
     opusenc

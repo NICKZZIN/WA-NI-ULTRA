@@ -650,73 +650,193 @@ static bool encodeCachedTier(
         return true;
     }
 
-    // Transparent path (`hasAlpha == true`: GIF / CONTAIN / CIRCLE)
-    WebPAnimEncoderOptions animOpts;
-    if (!WebPAnimEncoderOptionsInit(&animOpts)) return false;
-    animOpts.anim_params.loop_count = 0;
-    animOpts.anim_params.bgcolor = 0x00000000;
-    animOpts.minimize_size = 0;
-    animOpts.allow_mixed = 0;
-
+    // Transparent path (`hasAlpha == true`: GIF / CONTAIN / CIRCLE) — multi-threaded batch encode + WebPMux + instant early-abort
     WebPConfig config;
     if (!WebPConfigPreset(&config, WEBP_PRESET_DEFAULT, tier.quality)) return false;
     config.method = methodLevel > 3 ? 3 : methodLevel;
-    config.thread_level = 1;
+    config.thread_level = 0; // Frame-level parallelism across std::thread workers
     config.alpha_compression = 1;
     config.alpha_filtering = 1;
     config.alpha_quality = 100;
     if (!WebPValidateConfig(&config)) return false;
 
-    WebPAnimEncoder* enc = WebPAnimEncoderNew(W, H, &animOpts);
-    if (!enc) return false;
+    const unsigned hwThreads = std::thread::hardware_concurrency();
+    const size_t numWorkers = [&]() -> size_t {
+        if (hwThreads == 0) return 4;
+        if (hwThreads <= 2) return hwThreads;
+        if (hwThreads <= 4) return hwThreads - 1;
+        const size_t scaled = static_cast<size_t>((hwThreads * 3 + 1) / 4);
+        return scaled < 4 ? 4 : (scaled > 10 ? 10 : scaled);
+    }();
+    const size_t batchCap = (numWorkers * 2 > 12) ? 12 : (numWorkers * 2); // Capped at 12 RGBA frames (~12 MB RAM)
 
-    std::vector<uint8_t> rawRgba(ctx->frameBytes);
-    int clockMs = 0;
+    struct PreparedRgbaFrame {
+        std::vector<uint8_t> rgba;
+        int durationMs = 33;
+    };
+    std::vector<PreparedRgbaFrame> batch(batchCap);
+    for (auto& pf : batch) pf.rgba.resize(ctx->frameBytes);
+
+    std::vector<PendingAnmfChunk> chunks;
+    chunks.reserve(pickedIndices.size());
+    std::atomic<size_t> runningTotalBytes(64);
+    const size_t abortLimit = static_cast<size_t>(budgetBytes + 4096);
+
+    auto flushRgbaBatch = [&](size_t count) -> bool {
+        if (count == 0) return true;
+        std::vector<PendingAnmfChunk> batchOut(count);
+        std::atomic<bool> failed(false);
+        std::atomic<bool> aborted(false);
+
+        auto encodeSlice = [&](size_t startIdx, size_t endIdx) {
+            for (size_t k = startIdx; k < endIdx; ++k) {
+                if (failed.load(std::memory_order_relaxed) || aborted.load(std::memory_order_relaxed)) return;
+                WebPPicture pic;
+                if (!WebPPictureInit(&pic)) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                pic.width = W;
+                pic.height = H;
+                pic.use_argb = 1;
+                if (!WebPPictureImportRGBA(&pic, batch[k].rgba.data(), W * 4)) {
+                    WebPPictureFree(&pic);
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                if (inner < W) {
+                    if (!WebPPictureRescale(&pic, inner, inner) || !WebPPictureRescale(&pic, W, H)) {
+                        WebPPictureFree(&pic);
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+                WebPMemoryWriter writer;
+                WebPMemoryWriterInit(&writer);
+                pic.writer = WebPMemoryWrite;
+                pic.custom_ptr = &writer;
+
+                const int ok = WebPEncode(&config, &pic);
+                WebPPictureFree(&pic);
+                if (!ok || !writer.mem || writer.size == 0) {
+                    WebPMemoryWriterClear(&writer);
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                batchOut[k].bytes = writer.mem;
+                batchOut[k].size = writer.size;
+                batchOut[k].durationMs = batch[k].durationMs;
+
+                const size_t newTotal = runningTotalBytes.fetch_add(writer.size + 24, std::memory_order_relaxed) + writer.size + 24;
+                if (enforceEarlyAbort && newTotal > abortLimit) {
+                    aborted.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        };
+
+        if (numWorkers <= 1 || count == 1) {
+            encodeSlice(0, count);
+        } else {
+            const size_t workersToUse = count < numWorkers ? count : numWorkers;
+            std::vector<std::thread> threads;
+            threads.reserve(workersToUse - 1);
+            const size_t perWorker = (count + workersToUse - 1) / workersToUse;
+            for (size_t w = 1; w < workersToUse; ++w) {
+                const size_t s = w * perWorker;
+                const size_t e = (s + perWorker < count) ? (s + perWorker) : count;
+                if (s < e) {
+                    threads.emplace_back(encodeSlice, s, e);
+                }
+            }
+            encodeSlice(0, perWorker < count ? perWorker : count);
+            for (auto& t : threads) t.join();
+        }
+
+        if (failed.load() || aborted.load()) {
+            freePendingChunks(batchOut);
+            return false;
+        }
+        for (auto& c : batchOut) {
+            chunks.push_back(c);
+        }
+        return true;
+    };
+
+    size_t batchCount = 0;
     for (size_t j = 0; j < pickedIndices.size(); ++j) {
         const long fileOff = static_cast<long>(pickedIndices[j]) * static_cast<long>(ctx->frameBytes);
         if (fseek(ctx->fp, fileOff, SEEK_SET) != 0 ||
-            fread(rawRgba.data(), 1, ctx->frameBytes, ctx->fp) != ctx->frameBytes) {
-            WebPAnimEncoderDelete(enc);
+            fread(batch[batchCount].rgba.data(), 1, ctx->frameBytes, ctx->fp) != ctx->frameBytes) {
+            freePendingChunks(chunks);
             return false;
         }
-
-        WebPPicture pic;
-        if (!WebPPictureInit(&pic)) {
-            WebPAnimEncoderDelete(enc);
-            return false;
-        }
-        pic.width = W;
-        pic.height = H;
-        pic.use_argb = 1;
-        if (!WebPPictureImportRGBA(&pic, rawRgba.data(), W * 4)) {
-            WebPPictureFree(&pic);
-            WebPAnimEncoderDelete(enc);
-            return false;
-        }
-        if (inner < W) {
-            if (!WebPPictureRescale(&pic, inner, inner) || !WebPPictureRescale(&pic, W, H)) {
-                WebPPictureFree(&pic);
-                WebPAnimEncoderDelete(enc);
+        batch[batchCount].durationMs = pickedDurations[j];
+        batchCount++;
+        if (batchCount == batchCap) {
+            if (!flushRgbaBatch(batchCount)) {
+                freePendingChunks(chunks);
                 return false;
             }
+            batchCount = 0;
         }
-        const int ok = WebPAnimEncoderAdd(enc, &pic, clockMs, &config);
-        WebPPictureFree(&pic);
-        if (!ok) {
-            WebPAnimEncoderDelete(enc);
+    }
+    if (batchCount > 0) {
+        if (!flushRgbaBatch(batchCount)) {
+            freePendingChunks(chunks);
             return false;
         }
-        clockMs += pickedDurations[j];
     }
 
-    const bool assembledOk =
-        WebPAnimEncoderAdd(enc, nullptr, clockMs, nullptr) &&
-        WebPAnimEncoderAssemble(enc, outAssembled) &&
-        outAssembled->bytes != nullptr &&
-        outAssembled->size > 0;
-    WebPAnimEncoderDelete(enc);
+    if (chunks.empty()) return false;
 
-    if (!assembledOk) {
+    if (chunks.size() == 1) {
+        PendingAnmfChunk dup;
+        dup.size = chunks[0].size;
+        dup.bytes = static_cast<uint8_t*>(WebPMalloc(dup.size));
+        if (dup.bytes) {
+            memcpy(dup.bytes, chunks[0].bytes, dup.size);
+            const int half = chunks[0].durationMs > 40 ? (chunks[0].durationMs / 2) : 20;
+            dup.durationMs = chunks[0].durationMs - half;
+            chunks[0].durationMs = half;
+            chunks.push_back(dup);
+        }
+    }
+
+    WebPMux* mux = WebPMuxNew();
+    if (!mux) {
+        freePendingChunks(chunks);
+        return false;
+    }
+    WebPMuxSetCanvasSize(mux, W, H);
+    for (const auto& c : chunks) {
+        WebPMuxFrameInfo fi;
+        memset(&fi, 0, sizeof(fi));
+        fi.bitstream.bytes = c.bytes;
+        fi.bitstream.size = c.size;
+        fi.x_offset = 0;
+        fi.y_offset = 0;
+        fi.duration = c.durationMs;
+        fi.id = WEBP_CHUNK_ANMF;
+        fi.dispose_method = WEBP_MUX_DISPOSE_BACKGROUND;
+        fi.blend_method = WEBP_MUX_NO_BLEND;
+        if (WebPMuxPushFrame(mux, &fi, /*copy_data=*/0) != WEBP_MUX_OK) {
+            WebPMuxDelete(mux);
+            freePendingChunks(chunks);
+            return false;
+        }
+    }
+    WebPMuxAnimParams animParams;
+    animParams.bgcolor = 0x00000000;
+    animParams.loop_count = 0;
+    WebPMuxSetAnimationParams(mux, &animParams);
+
+    const WebPMuxError muxErr = WebPMuxAssemble(mux, outAssembled);
+    const int finalFrames = static_cast<int>(chunks.size());
+    WebPMuxDelete(mux);
+    freePendingChunks(chunks);
+
+    if (muxErr != WEBP_MUX_OK || !outAssembled->bytes || outAssembled->size == 0) {
         WebPDataClear(outAssembled);
         return false;
     }
@@ -724,7 +844,7 @@ static bool encodeCachedTier(
         WebPDataClear(outAssembled);
         return false;
     }
-    *outFrameCount = static_cast<int>(pickedIndices.size());
+    *outFrameCount = finalFrames;
     return true;
 }
 
@@ -1006,4 +1126,99 @@ Java_com_wmods_wppenhacer_utils_NativeWebpBridge_nativeCacheDestroy(
     if (handle == 0) return;
     auto* ctx = reinterpret_cast<NativeFrameCacheContext*>(handle);
     delete ctx;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_wmods_wppenhacer_utils_NativeWebpBridge_nativeYuv420ToRgba(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jobject yBufJ,
+    jobject uBufJ,
+    jobject vBufJ,
+    jint yRowStride,
+    jint yPixelStride,
+    jint uvRowStride,
+    jint uvPixelStride,
+    jint cropLeft,
+    jint cropTop,
+    jint cropWidth,
+    jint cropHeight,
+    jint rotation,
+    jobject outRgbaBufJ,
+    jint outW,
+    jint outH
+) {
+    if (!yBufJ || !uBufJ || !vBufJ || !outRgbaBufJ) return JNI_FALSE;
+    if (cropWidth <= 0 || cropHeight <= 0 || outW <= 0 || outH <= 0) return JNI_FALSE;
+    if (yRowStride <= 0 || yPixelStride <= 0 || uvRowStride <= 0 || uvPixelStride <= 0) return JNI_FALSE;
+
+    const auto* yPlane = static_cast<const uint8_t*>(env->GetDirectBufferAddress(yBufJ));
+    const auto* uPlane = static_cast<const uint8_t*>(env->GetDirectBufferAddress(uBufJ));
+    const auto* vPlane = static_cast<const uint8_t*>(env->GetDirectBufferAddress(vBufJ));
+    auto* outRgba = static_cast<uint8_t*>(env->GetDirectBufferAddress(outRgbaBufJ));
+    if (!yPlane || !uPlane || !vPlane || !outRgba) return JNI_FALSE;
+
+    const jlong yCap = env->GetDirectBufferCapacity(yBufJ);
+    const jlong uCap = env->GetDirectBufferCapacity(uBufJ);
+    const jlong vCap = env->GetDirectBufferCapacity(vBufJ);
+    const jlong outCap = env->GetDirectBufferCapacity(outRgbaBufJ);
+    if (outCap < static_cast<jlong>(outW) * static_cast<jlong>(outH) * 4) return JNI_FALSE;
+
+    const int maxPx = cropLeft + cropWidth - 1;
+    const int maxPy = cropTop + cropHeight - 1;
+    if (cropLeft < 0 || cropTop < 0 || maxPx < 0 || maxPy < 0) return JNI_FALSE;
+    const jlong maxYIdx = static_cast<jlong>(maxPy) * yRowStride + static_cast<jlong>(maxPx) * yPixelStride;
+    const jlong maxUvIdx = static_cast<jlong>(maxPy >> 1) * uvRowStride + static_cast<jlong>(maxPx >> 1) * uvPixelStride;
+    if (maxYIdx >= yCap || maxUvIdx >= uCap || maxUvIdx >= vCap) return JNI_FALSE;
+
+    const int rot = ((rotation % 360) + 360) % 360;
+    const int dispW = (rot == 90 || rot == 270) ? cropHeight : cropWidth;
+    const int dispH = (rot == 90 || rot == 270) ? cropWidth : cropHeight;
+
+    for (int dy = 0; dy < outH; ++dy) {
+        int vy = (dy * dispH) / outH;
+        if (vy >= dispH) vy = dispH - 1;
+        uint8_t* dstRow = outRgba + static_cast<size_t>(dy) * static_cast<size_t>(outW) * 4;
+
+        for (int dx = 0; dx < outW; ++dx) {
+            int vx = (dx * dispW) / outW;
+            if (vx >= dispW) vx = dispW - 1;
+
+            int sx, sy;
+            if (rot == 90) {
+                sx = vy;
+                sy = cropHeight - 1 - vx;
+            } else if (rot == 180) {
+                sx = cropWidth - 1 - vx;
+                sy = cropHeight - 1 - vy;
+            } else if (rot == 270) {
+                sx = cropWidth - 1 - vy;
+                sy = vx;
+            } else {
+                sx = vx;
+                sy = vy;
+            }
+
+            const int px = cropLeft + sx;
+            const int py = cropTop + sy;
+            const int yVal = yPlane[static_cast<size_t>(py) * yRowStride + static_cast<size_t>(px) * yPixelStride];
+            const size_t uvIdx = static_cast<size_t>(py >> 1) * uvRowStride + static_cast<size_t>(px >> 1) * uvPixelStride;
+            const int uVal = uPlane[uvIdx];
+            const int vVal = vPlane[uvIdx];
+
+            int c = yVal - 16;
+            if (c < 0) c = 0;
+            const int d = uVal - 128;
+            const int e = vVal - 128;
+            const int c298 = 298 * c + 128;
+            int r = (c298 + 409 * e) >> 8;
+            int g = (c298 - 100 * d - 208 * e) >> 8;
+            int b = (c298 + 516 * d) >> 8;
+            dstRow[dx * 4 + 0] = static_cast<uint8_t>(r < 0 ? 0 : (r > 255 ? 255 : r));
+            dstRow[dx * 4 + 1] = static_cast<uint8_t>(g < 0 ? 0 : (g > 255 ? 255 : g));
+            dstRow[dx * 4 + 2] = static_cast<uint8_t>(b < 0 ? 0 : (b > 255 ? 255 : b));
+            dstRow[dx * 4 + 3] = 255;
+        }
+    }
+    return JNI_TRUE;
 }

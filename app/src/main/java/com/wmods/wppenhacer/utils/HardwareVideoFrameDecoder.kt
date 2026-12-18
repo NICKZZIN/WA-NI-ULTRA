@@ -1,8 +1,10 @@
 package com.wmods.wppenhacer.utils
 
 import android.graphics.Bitmap
+import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.opengl.EGL14
@@ -25,10 +27,15 @@ import kotlin.math.min
 import kotlin.math.roundToLong
 
 /**
- * Hardware-accelerated sequential video frame decoder (`MediaExtractor` + `MediaCodec` + `EGL14` + `GLES20`).
+ * Hardware-accelerated sequential video frame decoder.
+ *
+ * Primary path: direct `MediaCodec` YUV_420_888 `Image` + native C++ `-O3` YUV→RGBA scaler/rotator
+ * (zero EGL context, zero `SurfaceTexture` deadlock, zero `glReadPixels` GPU stall, strict monotonic PTS).
+ * Secondary fallback: offscreen `EGL14` + `GLES20` PBuffer (for 10-bit HDR or surface-only codecs)
+ * with fast timeout abort and strict monotonic PTS.
  *
  * Streams frames sequentially into a SINGLE reusable `Bitmap` (zero `List<Bitmap>` accumulation in RAM!),
- * supporting 30 FPS and full 60-second clips inside WhatsApp's 256 MB Java heap without ever risking OOM,
+ * supporting smooth FPS and full 60-second clips inside WhatsApp's 256 MB Java heap without risking OOM,
  * and anchoring timestamps to `ptsUs - startUs` (`PTS - STARTPTS`) for 0ms A/V sync drift.
  */
 object HardwareVideoFrameDecoder {
@@ -36,7 +43,8 @@ object HardwareVideoFrameDecoder {
     class StreamResult(
         val frameCount: Int,
         val clipDurationMs: Long,
-        val sourceDurationMs: Long
+        val sourceDurationMs: Long,
+        val decoderMode: String = "YUV"
     )
 
     fun probeVideoDurationMs(videoFile: File): Long {
@@ -62,8 +70,11 @@ object HardwareVideoFrameDecoder {
     }
 
     /**
-     * Decodes [videoFile] sequentially on the GPU from [startMs] for up to [maxDurationMs] at [targetFps],
+     * Decodes [videoFile] sequentially from [startMs] for up to [maxDurationMs] at [targetFps],
      * reusing a single [Bitmap] across all frames and invoking [onFrame] with `(reusableRawBitmap, ptsFromStartMs)`.
+     *
+     * Tries the zero-EGL direct `MediaCodec` YUV_420_888 `Image` path first, and falls back to the
+     * `EGL14`/`GLES20` PBuffer path only if the codec requires Surface output (e.g. 10-bit HDR).
      */
     fun streamSequentialFrames(
         videoFile: File,
@@ -71,10 +82,308 @@ object HardwareVideoFrameDecoder {
         maxDurationMs: Long,
         targetFps: Int,
         maxFrames: Int,
+        onLog: ((String) -> Unit)? = null,
         onFrame: (rawBitmap: Bitmap, timestampMs: Int) -> Boolean
     ): StreamResult? {
         if (!videoFile.exists() || videoFile.length() < 64L) return null
 
+        if (NativeWebpBridge.ensureLoaded()) {
+            var emittedAny = false
+            val directRes = streamDirectYuvFrames(
+                videoFile = videoFile,
+                startMs = startMs,
+                maxDurationMs = maxDurationMs,
+                targetFps = targetFps,
+                maxFrames = maxFrames,
+                onLog = onLog
+            ) { bmp, ts ->
+                emittedAny = true
+                onFrame(bmp, ts)
+            }
+            if (directRes != null) return directRes
+            // If frames were already pushed into the caller's native cache before failing mid-stream,
+            // return null so the caller resets the cache cleanly before any fallback.
+            if (emittedAny) return null
+        }
+
+        return streamGlFrames(
+            videoFile = videoFile,
+            startMs = startMs,
+            maxDurationMs = maxDurationMs,
+            targetFps = targetFps,
+            maxFrames = maxFrames,
+            onLog = onLog,
+            onFrame = onFrame
+        )
+    }
+
+    /**
+     * Zero-EGL direct `MediaCodec` YUV_420_888 `Image` decoder + native C++ `-O3` YUV→RGBA conversion.
+     */
+    private fun streamDirectYuvFrames(
+        videoFile: File,
+        startMs: Long,
+        maxDurationMs: Long,
+        targetFps: Int,
+        maxFrames: Int,
+        onLog: ((String) -> Unit)?,
+        onFrame: (rawBitmap: Bitmap, timestampMs: Int) -> Boolean
+    ): StreamResult? {
+        val extractor = MediaExtractor()
+        var decoder: MediaCodec? = null
+        var reusableRawBmp: Bitmap? = null
+
+        return try {
+            FileInputStream(videoFile).use { fis ->
+                extractor.setDataSource(fis.fd)
+            }
+
+            var videoTrackIndex = -1
+            var trackFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/")) {
+                    videoTrackIndex = i
+                    trackFormat = fmt
+                    break
+                }
+            }
+            if (videoTrackIndex < 0 || trackFormat == null) return null
+
+            val mime = trackFormat.getString(MediaFormat.KEY_MIME) ?: return null
+            val rawWidth = getIntSafe(trackFormat, MediaFormat.KEY_WIDTH, 512).coerceAtLeast(16)
+            val rawHeight = getIntSafe(trackFormat, MediaFormat.KEY_HEIGHT, 512).coerceAtLeast(16)
+            val rotation = getIntSafe(trackFormat, MediaFormat.KEY_ROTATION, 0)
+            val durationUs = getLongSafe(trackFormat, MediaFormat.KEY_DURATION, 0L)
+
+            val (outW, outH) = computeOutputSize(rawWidth, rawHeight, rotation)
+
+            val startUs = (startMs.coerceAtLeast(0L)) * 1000L
+            val requestedDurUs = (maxDurationMs.coerceAtLeast(300L)) * 1000L
+            val endUs = if (durationUs > startUs + 150_000L) {
+                min(durationUs, startUs + requestedDurUs)
+            } else {
+                startUs + requestedDurUs
+            }
+
+            val clampedFps = targetFps.coerceIn(1, 30)
+            val stepUs = (1_000_000.0 / clampedFps).roundToLong().coerceAtLeast(30_000L)
+
+            extractor.selectTrack(videoTrackIndex)
+            if (startUs > 0L) {
+                extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            }
+
+            trackFormat.setInteger(
+                MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+            )
+
+            decoder = MediaCodec.createDecoderByType(mime)
+            decoder.configure(trackFormat, null, null, 0)
+            decoder.start()
+
+            val outRgbaBuf = ByteBuffer.allocateDirect(outW * outH * 4).order(ByteOrder.nativeOrder())
+            reusableRawBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+
+            val bufferInfo = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var nextWantedUs = startUs
+            var anchorOriginUs = -1L
+            var lastAcceptedUs = -1L
+            var emittedFrames = 0
+            var consecutiveIdlePolls = 0
+
+            while (!outputDone && emittedFrames < maxFrames) {
+                if (!inputDone) {
+                    val inBufIdx = decoder.dequeueInputBuffer(8_000L)
+                    if (inBufIdx >= 0) {
+                        val inBuf = decoder.getInputBuffer(inBufIdx)
+                        if (inBuf != null) {
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            val sampleTimeUs = extractor.sampleTime
+                            val sampleFlags = extractor.sampleFlags
+                            if (sampleSize < 0 || (sampleTimeUs > endUs + 150_000L && anchorOriginUs >= 0L)) {
+                                decoder.queueInputBuffer(
+                                    inBufIdx,
+                                    0,
+                                    0,
+                                    0L,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                inputDone = true
+                            } else {
+                                val codecFlags = if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                                } else {
+                                    0
+                                }
+                                decoder.queueInputBuffer(
+                                    inBufIdx,
+                                    0,
+                                    sampleSize,
+                                    sampleTimeUs.coerceAtLeast(0L),
+                                    codecFlags
+                                )
+                                extractor.advance()
+                            }
+                        }
+                    }
+                }
+
+                val outIdx = decoder.dequeueOutputBuffer(bufferInfo, 10_000L)
+                when {
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        consecutiveIdlePolls++
+                        if (consecutiveIdlePolls > 350) {
+                            onLog?.invoke("Decoder YUV atingiu limite de espera; alternando para EGL...")
+                            return null
+                        }
+                    }
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        consecutiveIdlePolls = 0
+                    }
+                    outIdx >= 0 -> {
+                        consecutiveIdlePolls = 0
+                        val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        val ptsUs = bufferInfo.presentationTimeUs
+
+                        val isMonotonic = lastAcceptedUs < 0L || ptsUs > lastAcceptedUs
+                        val shouldExtract = bufferInfo.size > 0 &&
+                            isMonotonic &&
+                            ptsUs >= (startUs - 12_000L) &&
+                            ptsUs <= (endUs + 35_000L) &&
+                            (anchorOriginUs < 0L || ptsUs >= nextWantedUs - (stepUs / 3))
+
+                        if (shouldExtract) {
+                            val image = runCatching { decoder.getOutputImage(outIdx) }.getOrNull()
+                            if (image == null || image.format != ImageFormat.YUV_420_888 || image.planes.size < 3) {
+                                runCatching { image?.close() }
+                                decoder.releaseOutputBuffer(outIdx, false)
+                                if (emittedFrames == 0) {
+                                    onLog?.invoke("Codec não forneceu YUV_420_888 direto; usando EGL...")
+                                    return null
+                                }
+                                continue
+                            }
+
+                            var convertedOk = false
+                            try {
+                                val planes = image.planes
+                                val yPlane = planes[0]
+                                val uPlane = planes[1]
+                                val vPlane = planes[2]
+                                val yBuf = if (yPlane.buffer.position() == 0) yPlane.buffer else yPlane.buffer.slice()
+                                val uBuf = if (uPlane.buffer.position() == 0) uPlane.buffer else uPlane.buffer.slice()
+                                val vBuf = if (vPlane.buffer.position() == 0) vPlane.buffer else vPlane.buffer.slice()
+                                val crop = image.cropRect
+                                if (yBuf.isDirect && uBuf.isDirect && vBuf.isDirect &&
+                                    uPlane.rowStride == vPlane.rowStride &&
+                                    uPlane.pixelStride == vPlane.pixelStride &&
+                                    crop.width() > 0 && crop.height() > 0
+                                ) {
+                                    outRgbaBuf.rewind()
+                                    convertedOk = NativeWebpBridge.nativeYuv420ToRgba(
+                                        yBuf = yBuf,
+                                        uBuf = uBuf,
+                                        vBuf = vBuf,
+                                        yRowStride = yPlane.rowStride,
+                                        yPixelStride = yPlane.pixelStride,
+                                        uvRowStride = uPlane.rowStride,
+                                        uvPixelStride = uPlane.pixelStride,
+                                        cropLeft = crop.left,
+                                        cropTop = crop.top,
+                                        cropWidth = crop.width(),
+                                        cropHeight = crop.height(),
+                                        rotation = rotation,
+                                        outRgbaBuf = outRgbaBuf,
+                                        outW = outW,
+                                        outH = outH
+                                    )
+                                }
+                            } finally {
+                                runCatching { image.close() }
+                                decoder.releaseOutputBuffer(outIdx, false)
+                            }
+
+                            if (!convertedOk) {
+                                if (emittedFrames == 0) return null
+                                continue
+                            }
+
+                            outRgbaBuf.rewind()
+                            reusableRawBmp.copyPixelsFromBuffer(outRgbaBuf)
+
+                            if (anchorOriginUs < 0L) {
+                                anchorOriginUs = if (kotlin.math.abs(ptsUs - startUs) <= 250_000L) {
+                                    min(startUs, ptsUs)
+                                } else {
+                                    ptsUs
+                                }
+                                nextWantedUs = ptsUs + stepUs
+                            } else {
+                                while (nextWantedUs <= ptsUs + (stepUs / 4)) {
+                                    nextWantedUs += stepUs
+                                }
+                            }
+                            lastAcceptedUs = ptsUs
+                            val ptsFromStartMs = (((ptsUs - anchorOriginUs) + 500L) / 1000L)
+                                .coerceAtLeast(0L)
+                                .toInt()
+                            if (!onFrame(reusableRawBmp, ptsFromStartMs)) {
+                                return null
+                            }
+                            emittedFrames++
+                        } else {
+                            decoder.releaseOutputBuffer(outIdx, false)
+                        }
+
+                        if (isEos || (anchorOriginUs >= 0L && ptsUs >= endUs)) {
+                            outputDone = true
+                        }
+                    }
+                }
+            }
+
+            if (emittedFrames < 1) return null
+
+            val naturalSpanMs = if (lastAcceptedUs > anchorOriginUs && anchorOriginUs >= 0L) {
+                ((lastAcceptedUs - anchorOriginUs + stepUs) / 1000L)
+            } else {
+                ((endUs - startUs) / 1000L)
+            }.coerceIn(250L, maxDurationMs)
+
+            StreamResult(
+                frameCount = emittedFrames,
+                clipDurationMs = naturalSpanMs,
+                sourceDurationMs = (durationUs / 1000L).coerceAtLeast(naturalSpanMs),
+                decoderMode = "YUV"
+            )
+        } catch (t: Throwable) {
+            onLog?.invoke("Decoder YUV direto indisponível (${t.javaClass.simpleName}); tentando EGL...")
+            null
+        } finally {
+            runCatching { decoder?.stop() }
+            runCatching { decoder?.release() }
+            runCatching { extractor.release() }
+            runCatching { reusableRawBmp?.recycle() }
+        }
+    }
+
+    /**
+     * Secondary GPU `EGL14` + `GLES20` PBuffer decoder with fast-fail timeout and strict monotonic PTS.
+     */
+    private fun streamGlFrames(
+        videoFile: File,
+        startMs: Long,
+        maxDurationMs: Long,
+        targetFps: Int,
+        maxFrames: Int,
+        onLog: ((String) -> Unit)?,
+        onFrame: (rawBitmap: Bitmap, timestampMs: Int) -> Boolean
+    ): StreamResult? {
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
         var glSurface: OffscreenGlSurface? = null
@@ -104,21 +413,7 @@ object HardwareVideoFrameDecoder {
             val rotation = getIntSafe(trackFormat, MediaFormat.KEY_ROTATION, 0)
             val durationUs = getLongSafe(trackFormat, MediaFormat.KEY_DURATION, 0L)
 
-            val displayW = if (rotation == 90 || rotation == 270) rawHeight else rawWidth
-            val displayH = if (rotation == 90 || rotation == 270) rawWidth else rawHeight
-
-            // Render at crisp >=512px short-edge resolution (capped at 896px max edge for high GPU throughput & tiny RAM)
-            val minSide = min(displayW, displayH).coerceAtLeast(1)
-            val maxSide = max(displayW, displayH).coerceAtLeast(1)
-            var scale = 1.0f
-            if (maxSide > 896) {
-                scale = 896f / maxSide.toFloat()
-            }
-            if (minSide * scale < 512f && minSide >= 512) {
-                scale = 512f / minSide.toFloat()
-            }
-            val outW = (displayW * scale).toInt().coerceIn(64, 1024) and 0x7FFFFFFE
-            val outH = (displayH * scale).toInt().coerceIn(64, 1024) and 0x7FFFFFFE
+            val (outW, outH) = computeOutputSize(rawWidth, rawHeight, rotation)
 
             val startUs = (startMs.coerceAtLeast(0L)) * 1000L
             val requestedDurUs = (maxDurationMs.coerceAtLeast(300L)) * 1000L
@@ -149,6 +444,8 @@ object HardwareVideoFrameDecoder {
             var anchorOriginUs = -1L
             var lastAcceptedUs = -1L
             var emittedFrames = 0
+            var consecutiveTimeouts = 0
+            var consecutiveIdlePolls = 0
 
             while (!outputDone && emittedFrames < maxFrames) {
                 if (!inputDone) {
@@ -158,6 +455,7 @@ object HardwareVideoFrameDecoder {
                         if (inBuf != null) {
                             val sampleSize = extractor.readSampleData(inBuf, 0)
                             val sampleTimeUs = extractor.sampleTime
+                            val sampleFlags = extractor.sampleFlags
                             if (sampleSize < 0 || (sampleTimeUs > endUs + 150_000L && anchorOriginUs >= 0L)) {
                                 decoder.queueInputBuffer(
                                     inBufIdx,
@@ -168,12 +466,17 @@ object HardwareVideoFrameDecoder {
                                 )
                                 inputDone = true
                             } else {
+                                val codecFlags = if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                                } else {
+                                    0
+                                }
                                 decoder.queueInputBuffer(
                                     inBufIdx,
                                     0,
                                     sampleSize,
                                     sampleTimeUs.coerceAtLeast(0L),
-                                    0
+                                    codecFlags
                                 )
                                 extractor.advance()
                             }
@@ -183,13 +486,24 @@ object HardwareVideoFrameDecoder {
 
                 val outIdx = decoder.dequeueOutputBuffer(bufferInfo, 10_000L)
                 when {
-                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
-                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> Unit
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        consecutiveIdlePolls++
+                        if (consecutiveIdlePolls > 350) {
+                            onLog?.invoke("Decoder EGL atingiu limite de espera.")
+                            return null
+                        }
+                    }
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        consecutiveIdlePolls = 0
+                    }
                     outIdx >= 0 -> {
+                        consecutiveIdlePolls = 0
                         val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                         val ptsUs = bufferInfo.presentationTimeUs
 
+                        val isMonotonic = lastAcceptedUs < 0L || ptsUs > lastAcceptedUs
                         val shouldRender = bufferInfo.size > 0 &&
+                            isMonotonic &&
                             ptsUs >= (startUs - 12_000L) &&
                             ptsUs <= (endUs + 35_000L) &&
                             (anchorOriginUs < 0L || ptsUs >= nextWantedUs - (stepUs / 3))
@@ -197,11 +511,11 @@ object HardwareVideoFrameDecoder {
                         decoder.releaseOutputBuffer(outIdx, shouldRender)
 
                         if (shouldRender) {
-                            if (glSurface.awaitNewImage(1200L)) {
+                            if (glSurface.awaitNewImage(450L)) {
+                                consecutiveTimeouts = 0
                                 glSurface.drawIntoBitmap(reusableRawBmp)
 
                                 if (anchorOriginUs < 0L) {
-                                    // Anchor to startUs when within 250ms so A/V PTS=0 matches AudioOpusConverter 1:1!
                                     anchorOriginUs = if (kotlin.math.abs(ptsUs - startUs) <= 250_000L) {
                                         min(startUs, ptsUs)
                                     } else {
@@ -221,6 +535,12 @@ object HardwareVideoFrameDecoder {
                                     return null
                                 }
                                 emittedFrames++
+                            } else {
+                                consecutiveTimeouts++
+                                if (consecutiveTimeouts >= 2) {
+                                    onLog?.invoke("SurfaceTexture EGL sem resposta (2 timeouts); abortando rápido.")
+                                    return null
+                                }
                             }
                         }
 
@@ -242,9 +562,11 @@ object HardwareVideoFrameDecoder {
             StreamResult(
                 frameCount = emittedFrames,
                 clipDurationMs = naturalSpanMs,
-                sourceDurationMs = (durationUs / 1000L).coerceAtLeast(naturalSpanMs)
+                sourceDurationMs = (durationUs / 1000L).coerceAtLeast(naturalSpanMs),
+                decoderMode = "EGL"
             )
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            onLog?.invoke("Falha no decoder EGL (${t.javaClass.simpleName}: ${t.message ?: "sem detalhes"})")
             null
         } finally {
             runCatching { decoder?.stop() }
@@ -253,6 +575,23 @@ object HardwareVideoFrameDecoder {
             runCatching { extractor.release() }
             runCatching { reusableRawBmp?.recycle() }
         }
+    }
+
+    private fun computeOutputSize(rawWidth: Int, rawHeight: Int, rotation: Int): Pair<Int, Int> {
+        val displayW = if (rotation == 90 || rotation == 270) rawHeight else rawWidth
+        val displayH = if (rotation == 90 || rotation == 270) rawWidth else rawHeight
+        val minSide = min(displayW, displayH).coerceAtLeast(1)
+        val maxSide = max(displayW, displayH).coerceAtLeast(1)
+        var scale = 1.0f
+        if (maxSide > 896) {
+            scale = 896f / maxSide.toFloat()
+        }
+        if (minSide * scale < 512f && minSide >= 512) {
+            scale = 512f / minSide.toFloat()
+        }
+        val outW = (displayW * scale).toInt().coerceIn(64, 1024) and 0x7FFFFFFE
+        val outH = (displayH * scale).toInt().coerceIn(64, 1024) and 0x7FFFFFFE
+        return outW to outH
     }
 
     private fun getIntSafe(fmt: MediaFormat, key: String, fallback: Int): Int =
@@ -315,6 +654,7 @@ object HardwareVideoFrameDecoder {
             makeCurrent()
             initGlShaderAndTexture()
             surfaceTexture = SurfaceTexture(textureId)
+            surfaceTexture.setDefaultBufferSize(width, height)
             surfaceTexture.setOnFrameAvailableListener(this, callbackHandler)
             surface = Surface(surfaceTexture)
         }

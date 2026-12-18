@@ -1,3 +1,13 @@
+[WA-NI-ULTRA 1.9.6]
+
+[VIDEO STICKER SPEED & FRAME ORDER FIX]
+* Eliminated 3+ minute stalls and shuffled/stuttering frames during animated and sound video sticker creation:
+  - Added a zero-EGL direct `MediaCodec` (`COLOR_FormatYUV420Flexible` / `YUV_420_888`) decoder with native C++ `-O3` YUV→RGBA rotation/scaling (`nativeYuv420ToRgba`) in `HardwareVideoFrameDecoder.kt` and `WebpNativeBridge.cpp`, bypassing slow `glReadPixels` GPU stalls and `SurfaceTexture` timeouts on Qualcomm/Android 16 devices
+  - Enforced strict monotonic PTS ordering (`ptsUs > lastAcceptedUs`) and proper `MediaCodec.BUFFER_FLAG_KEY_FRAME` propagation in both YUV and EGL decoders, plus `setDefaultBufferSize` and fast 2-timeout abort in the EGL fallback
+  - Fixed `MediaMetadataRetriever` fallback in `WebpStickerEncoder.kt` by capping fallback FPS/frames and removing per-frame `OPTION_CLOSEST_SYNC` fallback that jumped backward to earlier keyframes and shuffled frames
+  - Parallelized the transparent WebP path (`CONTAIN` / `CIRCLE` / GIF) in `WebpNativeBridge.cpp` with adaptive multi-threaded batch encoding + `WebPMux` + early-abort, and enabled `-O3` / NEON compiler optimizations for `audio_opus_converter` in `CMakeLists.txt`
+  - Added per-phase decode/encode timing logs in the Bot Console for instant diagnostics
+
 [WA-NI-ULTRA 1.9.5]
 
 [UI LAG FIX & ADAPTIVE MULTI-THREADED STICKER ENCODER]

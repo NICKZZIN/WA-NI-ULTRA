@@ -234,8 +234,8 @@ object WebpStickerEncoder {
 
         val captureFps = when {
             isGif -> 20
-            estClipMs <= 14_000L -> 30
-            estClipMs <= 32_000L -> 24
+            estClipMs <= 8_000L -> 30
+            estClipMs <= 22_000L -> 24
             else -> 18
         }
 
@@ -328,26 +328,29 @@ object WebpStickerEncoder {
                 return cacheHandle != 0L
             }
 
+            val decodeStartNs = System.nanoTime()
             var clipSpanMs = 0L
             if (isGif) {
                 clipSpanMs = streamGifFrames(videoFile, startMs, requestedMaxMs, captureFps) { bmp, ts ->
                     pushDecodedFrame(bmp, ts, false)
                 }
             } else {
-                // Single-pass GPU hardware decode into native YUV420 disk cache (no re-decoding!)
+                // Single-pass hardware decode (direct YUV420 primary, EGL fallback) into native disk cache
                 val hwRes = HardwareVideoFrameDecoder.streamSequentialFrames(
                     videoFile = videoFile,
                     startMs = startMs,
                     maxDurationMs = requestedMaxMs,
                     targetFps = captureFps,
-                    maxFrames = MAX_STREAM_FRAMES
+                    maxFrames = MAX_STREAM_FRAMES,
+                    onLog = onLog
                 ) { bmp, ts ->
                     pushDecodedFrame(bmp, ts, true)
                 }
                 if (hwRes != null && streamSuccess && addedFrames >= 1) {
                     clipSpanMs = hwRes.clipDurationMs
+                    val decodeMs = (System.nanoTime() - decodeStartNs) / 1_000_000L
                     onLog?.invoke(
-                        "Decodificado via GPU em 1 passada: $addedFrames quadros (${String.format(java.util.Locale.US, "%.1f", clipSpanMs / 1000f)}s) · comprimindo WebP HD..."
+                        "Decodificado (${hwRes.decoderMode}) em ${decodeMs}ms: $addedFrames quadros (${String.format(java.util.Locale.US, "%.1f", clipSpanMs / 1000f)}s) · comprimindo WebP HD..."
                     )
                 } else {
                     if (addedFrames > 0 || !streamSuccess) {
@@ -355,7 +358,8 @@ object WebpStickerEncoder {
                             throw IllegalStateException("Falha ao reinicializar cache nativo de quadros.")
                         }
                     }
-                    val fallbackFps = min(captureFps, 18)
+                    val fallbackFps = min(captureFps, 10)
+                    onLog?.invoke("Usando fallback MediaMetadataRetriever (${fallbackFps}fps)...")
                     clipSpanMs = streamRetrieverFrames(videoFile, startMs, requestedMaxMs, fallbackFps) { bmp, ts ->
                         pushDecodedFrame(bmp, ts, true)
                     }
@@ -384,6 +388,7 @@ object WebpStickerEncoder {
                 val handleToConsume = cacheHandle
                 cacheHandle = 0L // nativeCacheEncodeBestWebp frees the C++ context & deletes cacheFile
 
+                val encodeStartNs = System.nanoTime()
                 val writtenBytes = NativeWebpBridge.nativeCacheEncodeBestWebp(
                     handle = handleToConsume,
                     endTimestampMs = endTsMs,
@@ -391,6 +396,7 @@ object WebpStickerEncoder {
                     outWebpPath = outWebpFile.absolutePath,
                     statsOut = stats
                 )
+                val encodeMs = (System.nanoTime() - encodeStartNs) / 1_000_000L
                 if (writtenBytes > 0 && outWebpFile.exists()) {
                     val rawWebp = outWebpFile.readBytes()
                     val withExif = injectWhatsAppExif(rawWebp, packName, author, opts.soundSha256Base64)
@@ -407,7 +413,7 @@ object WebpStickerEncoder {
                     val finalDurationMs = stats[4].takeIf { it > 0 }?.toLong() ?: endTsMs.toLong()
 
                     onLog?.invoke(
-                        "Figurinha 512×512 HD pronta: ${withExif.size / 1024} KB ($bestFrames quadros @ $bestFps fps, q=$bestQuality, ${String.format(java.util.Locale.US, "%.1f", finalDurationMs / 1000f)}s)"
+                        "Figurinha 512×512 HD pronta em ${encodeMs}ms: ${withExif.size / 1024} KB ($bestFrames quadros @ $bestFps fps, q=$bestQuality, ${String.format(java.util.Locale.US, "%.1f", finalDurationMs / 1000f)}s)"
                     )
                     return EncodedSticker(
                         webpBytes = withExif,
@@ -463,9 +469,9 @@ object WebpStickerEncoder {
             val availableMs = max(300L, rawDurationMs - safeStartMs)
             val clipDurationMs = min(maxDurationMs.coerceIn(300L, MAX_ANIM_DURATION_MS), availableMs)
 
-            val clampedFps = targetFps.coerceIn(1, 24)
-            val intervalMs = (1000.0 / clampedFps).roundToInt().coerceAtLeast(40)
-            val totalFrames = (clipDurationMs / intervalMs).toInt().coerceIn(2, MAX_STREAM_FRAMES)
+            val clampedFps = targetFps.coerceIn(1, 10)
+            val intervalMs = (1000.0 / clampedFps).roundToInt().coerceAtLeast(100)
+            val totalFrames = (clipDurationMs / intervalMs).toInt().coerceIn(2, 90)
 
             var emitted = 0
             for (f in 0 until totalFrames) {
@@ -812,14 +818,14 @@ object WebpStickerEncoder {
                 retriever.getScaledFrameAtTime(
                     timeUs,
                     MediaMetadataRetriever.OPTION_CLOSEST,
-                    1024,
-                    1024
+                    640,
+                    640
                 )
             }.getOrNull()?.let { return it }
         }
+        // Never fall back to OPTION_CLOSEST_SYNC per-frame: jumping back to earlier keyframes shuffles frame order!
         return runCatching {
             retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
-                ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
         }.getOrNull()
     }
 

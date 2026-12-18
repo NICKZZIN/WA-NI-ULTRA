@@ -57,4 +57,23 @@ object NativeWebpBridge {
 
     @JvmStatic
     external fun nativeCacheDestroy(handle: Long)
+
+    @JvmStatic
+    external fun nativeYuv420ToRgba(
+        yBuf: ByteBuffer,
+        uBuf: ByteBuffer,
+        vBuf: ByteBuffer,
+        yRowStride: Int,
+        yPixelStride: Int,
+        uvRowStride: Int,
+        uvPixelStride: Int,
+        cropLeft: Int,
+        cropTop: Int,
+        cropWidth: Int,
+        cropHeight: Int,
+        rotation: Int,
+        outRgbaBuf: ByteBuffer,
+        outW: Int,
+        outH: Int
+    ): Boolean
 }
