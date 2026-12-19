@@ -311,10 +311,20 @@ class Others(loader: ClassLoader, preferences: SharedPreferences) : Feature(load
         val savedHomeNodeBounds = WeakHashMap<View, IntArray>()
         val collapsedHomeHeaderNodes = WeakHashMap<View, Boolean>()
         val monitoredHomeLists = WeakHashMap<ViewGroup, Runnable>()
+        val monitoredSwipeCombos = WeakHashMap<ViewGroup, Boolean>()
+        val hookedSwipeMeasureClasses = Collections.synchronizedSet(HashSet<Class<*>>())
         val zeroListHeadersByContext = WeakHashMap<Context, View>()
+        val setMeasuredDimensionMethod = runCatching {
+            View::class.java.getDeclaredMethod(
+                "setMeasuredDimension",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            ).apply { isAccessible = true }
+        }.getOrNull()
 
         val contactRowContainerId = Utils.getID("contact_row_container", "id")
         val swipeRevealContainerId = Utils.getID("conversations_swipe_to_reveal_container", "id")
+        val headerComboId = Utils.getID("conversations_swipe_to_reveal_header_combo", "id")
         val lockedHeaderId = Utils.getID("conversations_locked_header", "id")
         val filterRecyclerId = Utils.getID("conversations_swipe_to_reveal_filter_recycler_view", "id")
         val filterStubId = Utils.getID("conversations_swipe_to_reveal_filters_stub", "id")
@@ -585,6 +595,108 @@ class Others(loader: ClassLoader, preferences: SharedPreferences) : Feature(load
             return mutated
         }
 
+        fun computeSwipeComboNaturalHeight(combo: ViewGroup): Int {
+            var total = 0
+            for (i in 0 until combo.childCount) {
+                val child = combo.getChildAt(i) ?: continue
+                if (child.visibility != View.VISIBLE) continue
+                if (isHiddenFilterNode(child)) continue
+                if (!hasAnyVisibleLeafContent(child)) continue
+                val h = if (child.height > 0) child.height else child.measuredHeight
+                if (h <= 0) return 0
+                val mlp = child.layoutParams as? ViewGroup.MarginLayoutParams
+                total += h + (mlp?.topMargin ?: 0) + (mlp?.bottomMargin ?: 0)
+            }
+            if (total <= 0) return 0
+            return total + combo.paddingTop
+        }
+
+        fun hookSwipeWrapperMeasureIfNeeded(wrapper: ViewGroup) {
+            if (filterSeen || setMeasuredDimensionMethod == null || headerComboId <= 0) return
+            val cls = wrapper.javaClass
+            val clsName = cls.name
+            if (clsName.startsWith("android.") || clsName.startsWith("androidx.")) return
+            if (!hookedSwipeMeasureClasses.add(cls)) return
+            runCatching {
+                val onMeasureMethod = cls.resolve().optional(silent = true).firstMethodOrNull {
+                    name = "onMeasure"
+                    parameters(Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!)
+                } ?: return@runCatching
+                onMeasureMethod.hook {
+                    after {
+                        val v = instance as? ViewGroup ?: return@after
+                        val combo = v.findViewById<ViewGroup>(headerComboId) ?: return@after
+                        val naturalH = computeSwipeComboNaturalHeight(combo)
+                        if (naturalH > 0 && v.measuredHeight > naturalH) {
+                            runCatching {
+                                setMeasuredDimensionMethod.invoke(v, v.measuredWidth, naturalH)
+                            }
+                        }
+                    }
+                }
+                wrapper.requestLayout()
+            }.onFailure { logDebug(it) }
+        }
+
+        fun clampSwipeRevealHeaderHeight(combo: ViewGroup): Boolean {
+            if (filterSeen) return false
+            if (!monitoredSwipeCombos.containsKey(combo)) {
+                monitoredSwipeCombos[combo] = true
+                combo.addOnLayoutChangeListener { v, _, top, _, bottom, _, _, _, _ ->
+                    val vg = v as? ViewGroup ?: return@addOnLayoutChangeListener
+                    val naturalH = computeSwipeComboNaturalHeight(vg)
+                    if (naturalH > 0 && (bottom - top) > naturalH) {
+                        vg.post { clampSwipeRevealHeaderHeight(vg) }
+                    }
+                }
+            }
+
+            val targetMaxHeight = computeSwipeComboNaturalHeight(combo)
+            if (targetMaxHeight <= 0) return false
+
+            var mutated = false
+            var cur: View? = combo
+            var hops = 0
+            while (cur != null && hops < 4) {
+                if (isListContainer(cur)) break
+                val parent = cur.parent as? View
+                val isListDirectSlot = parent != null && isListContainer(parent)
+                if (cur is ViewGroup && cur !== combo) {
+                    hookSwipeWrapperMeasureIfNeeded(cur)
+                }
+                if (cur.minimumHeight > targetMaxHeight) {
+                    cur.minimumHeight = 0
+                    mutated = true
+                }
+                if (cur.paddingBottom > 0 && cur.height > targetMaxHeight) {
+                    cur.setPadding(cur.paddingLeft, cur.paddingTop, cur.paddingRight, 0)
+                    mutated = true
+                }
+                cur.layoutParams?.let { lp ->
+                    if (lp.height > targetMaxHeight) {
+                        lp.height = if (isListDirectSlot || cur === combo) {
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        } else {
+                            targetMaxHeight
+                        }
+                        cur.layoutParams = lp
+                        mutated = true
+                    } else if (!isListDirectSlot && lp.height == ViewGroup.LayoutParams.MATCH_PARENT && cur.height > targetMaxHeight) {
+                        lp.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                        cur.layoutParams = lp
+                        mutated = true
+                    }
+                }
+                if (isListDirectSlot || parent == null) break
+                cur = parent
+                hops++
+            }
+            if (mutated) {
+                combo.requestLayout()
+            }
+            return mutated
+        }
+
         fun syncTrackedHomeHeader(headerView: View): Boolean {
             if (containsChatRowContainer(headerView)) return false
             val hasContent = hasAnyVisibleLeafContent(headerView)
@@ -602,6 +714,16 @@ class Others(loader: ClassLoader, preferences: SharedPreferences) : Feature(load
                 }
                 if (headerView is ViewGroup) {
                     if (collapseEmptySubContainers(headerView)) changed = true
+                    if (!filterSeen && headerComboId > 0) {
+                        val combo = if (headerView.id == headerComboId) {
+                            headerView
+                        } else {
+                            headerView.findViewById<ViewGroup>(headerComboId)
+                        }
+                        if (combo != null && clampSwipeRevealHeaderHeight(combo)) {
+                            changed = true
+                        }
+                    }
                 }
                 return changed
             }
@@ -728,6 +850,7 @@ class Others(loader: ClassLoader, preferences: SharedPreferences) : Feature(load
             if (vid <= 0) return@onAttachedToWindow
             if ((contactRowContainerId > 0 && vid == contactRowContainerId) ||
                 (swipeRevealContainerId > 0 && vid == swipeRevealContainerId) ||
+                (headerComboId > 0 && vid == headerComboId) ||
                 (lockedHeaderId > 0 && vid == lockedHeaderId)
             ) {
                 findEnclosingHomeList(view)?.let { scheduleHomeListSync(it) }
@@ -737,6 +860,7 @@ class Others(loader: ClassLoader, preferences: SharedPreferences) : Feature(load
             if ((mask and visibilityMask) != 0) {
                 val vid = view.id
                 if ((swipeRevealContainerId > 0 && vid == swipeRevealContainerId) ||
+                    (headerComboId > 0 && vid == headerComboId) ||
                     (lockedHeaderId > 0 && vid == lockedHeaderId) ||
                     isHiddenFilterNode(view)
                 ) {
