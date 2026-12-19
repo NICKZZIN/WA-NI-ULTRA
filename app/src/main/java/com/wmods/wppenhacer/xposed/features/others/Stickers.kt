@@ -1,12 +1,20 @@
 package com.wmods.wppenhacer.xposed.features.others
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.drawable.Animatable
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
+import android.view.PixelCopy
 import android.view.View
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -19,6 +27,7 @@ import com.wmods.wppenhacer.xposed.core.components.AlertDialogWpp
 import com.wmods.wppenhacer.xposed.core.devkit.Unobfuscator
 import com.wmods.wppenhacer.xposed.utils.Utils
 import com.wmods.wppenhacer.xposed.utils.setTouchClickAndLongClickListener
+import java.lang.reflect.Modifier
 
 class Stickers(classLoader: ClassLoader, preferences: SharedPreferences) :
     Feature(classLoader, preferences) {
@@ -82,26 +91,113 @@ class Stickers(classLoader: ClassLoader, preferences: SharedPreferences) :
         }
     }
 
-    private fun captureStickerPreviewBitmap(stickerView: ImageView, drawable: Drawable?, targetPx: Int): Bitmap? {
-        return runCatching {
-            val w = stickerView.width.takeIf { it > 0 }
-                ?: drawable?.intrinsicWidth?.takeIf { it > 0 }
-                ?: targetPx
-            val h = stickerView.height.takeIf { it > 0 }
-                ?: drawable?.intrinsicHeight?.takeIf { it > 0 }
-                ?: targetPx
-            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bmp)
-            if (stickerView.width > 0 && stickerView.height > 0) {
-                stickerView.draw(canvas)
-            } else if (drawable != null) {
-                val oldBounds = drawable.copyBounds()
-                drawable.setBounds(0, 0, w, h)
-                drawable.draw(canvas)
-                if (!oldBounds.isEmpty) drawable.bounds = oldBounds
-            }
+    private fun isBitmapNonBlank(bmp: Bitmap): Boolean {
+        if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return false
+        val safeBmp = if (bmp.config == Bitmap.Config.HARDWARE) {
+            runCatching { bmp.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return true
+        } else {
             bmp
+        }
+        return try {
+            val stepX = (safeBmp.width / 8).coerceAtLeast(1)
+            val stepY = (safeBmp.height / 8).coerceAtLeast(1)
+            var y = stepY / 2
+            while (y < safeBmp.height) {
+                var x = stepX / 2
+                while (x < safeBmp.width) {
+                    if (Color.alpha(safeBmp.getPixel(x, y)) > 8) {
+                        return true
+                    }
+                    x += stepX
+                }
+                y += stepY
+            }
+            false
+        } finally {
+            if (safeBmp !== bmp) safeBmp.recycle()
+        }
+    }
+
+    private fun extractBitmapFromObject(obj: Any?, depth: Int = 0): Bitmap? {
+        if (obj == null || depth > 2) return null
+        if (obj is Bitmap) {
+            if (!obj.isRecycled && obj.width > 0 && obj.height > 0) {
+                val copy = runCatching { obj.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+                if (copy != null && isBitmapNonBlank(copy)) return copy
+                copy?.recycle()
+            }
+            return null
+        }
+        var cls: Class<*>? = obj.javaClass
+        while (cls != null && cls != Any::class.java) {
+            for (field in cls.declaredFields) {
+                if (Modifier.isStatic(field.modifiers)) continue
+                val ft = field.type
+                if (ft.isPrimitive || ft == String::class.java) continue
+                val value = runCatching {
+                    field.isAccessible = true
+                    field.get(obj)
+                }.getOrNull() ?: continue
+                if (value is Bitmap) {
+                    val found = extractBitmapFromObject(value, depth + 1)
+                    if (found != null) return found
+                } else if (depth < 2 && (value is Drawable || value.javaClass.name.startsWith("com.whatsapp") || value.javaClass.name.startsWith("X."))) {
+                    val found = extractBitmapFromObject(value, depth + 1)
+                    if (found != null) return found
+                }
+            }
+            cls = cls.superclass
+        }
+        return null
+    }
+
+    private fun drawViewToBitmap(target: View): Bitmap? {
+        if (target.width <= 0 || target.height <= 0) return null
+        return runCatching {
+            val bmp = Bitmap.createBitmap(target.width, target.height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            target.draw(canvas)
+            if (isBitmapNonBlank(bmp)) bmp else {
+                bmp.recycle()
+                null
+            }
         }.getOrNull()
+    }
+
+    private fun findActivity(context: Context): Activity? {
+        var ctx: Context? = context
+        while (ctx is ContextWrapper) {
+            if (ctx is Activity) return ctx
+            ctx = ctx.baseContext
+        }
+        return ctx as? Activity
+    }
+
+    private fun captureViaPixelCopy(context: Context, target: View, onCaptured: (Bitmap) -> Unit): Boolean {
+        val activity = findActivity(context) ?: return false
+        val window = activity.window ?: return false
+        if (target.width <= 0 || target.height <= 0 || !target.isAttachedToWindow) return false
+        return runCatching {
+            val loc = IntArray(2)
+            target.getLocationInWindow(loc)
+            val rect = Rect(loc[0], loc[1], loc[0] + target.width, loc[1] + target.height)
+            if (rect.width() <= 0 || rect.height() <= 0) return false
+            val bmp = Bitmap.createBitmap(rect.width(), rect.height(), Bitmap.Config.ARGB_8888)
+            PixelCopy.request(
+                window,
+                rect,
+                bmp,
+                { result ->
+                    if (result == PixelCopy.SUCCESS && isBitmapNonBlank(bmp)) {
+                        onCaptured(bmp)
+                    } else {
+                        bmp.recycle()
+                    }
+                },
+                Handler(Looper.getMainLooper())
+            )
+            true
+        }.getOrDefault(false)
     }
 
     private fun showAlertDialog(view: View) {
@@ -128,21 +224,25 @@ class Stickers(classLoader: ClassLoader, preferences: SharedPreferences) :
         if (srcDrawable is BitmapDrawable && srcDrawable.bitmap != null && !srcDrawable.bitmap.isRecycled) {
             image.setImageBitmap(srcDrawable.bitmap)
         } else {
-            // Animated WebP / sound / Lottie drawables in WhatsApp bind their Callback to stickerView
-            // and render blank if attached directly to a second ImageView. Clone when supported, or
-            // render a guaranteed visible snapshot from stickerView!
-            val cloned = runCatching { srcDrawable?.constantState?.newDrawable(context.resources)?.mutate() }.getOrNull()
-            if (cloned != null && cloned !is Animatable) {
-                image.setImageDrawable(cloned)
+            // Animated WebP / video / sound / Lottie stickers use GPU-accelerated or bound drawables
+            // that draw blank on a software Canvas or second ImageView.
+            // 1. Try extracting the active frame Bitmap directly or drawing a non-blank snapshot:
+            val instantBitmap = extractBitmapFromObject(srcDrawable)
+                ?: drawViewToBitmap(stickerView)
+                ?: drawViewToBitmap(view)
+            if (instantBitmap != null) {
+                image.setImageBitmap(instantBitmap)
             } else {
-                val snapshot = captureStickerPreviewBitmap(stickerView, srcDrawable, size)
-                if (snapshot != null) {
-                    image.setImageBitmap(snapshot)
-                } else if (cloned != null) {
+                val cloned = runCatching { srcDrawable?.constantState?.newDrawable(context.resources)?.mutate() }.getOrNull()
+                if (cloned != null && cloned !is Animatable) {
                     image.setImageDrawable(cloned)
-                    runCatching { (cloned as? Animatable)?.start() }
-                } else if (srcDrawable != null) {
-                    image.setImageDrawable(srcDrawable)
+                }
+            }
+            // 2. Also capture the exact GPU-rendered pixels from the sticker tray BEFORE dialog.show()
+            // covers or dims the screen — guaranteed to show animated & sound stickers!
+            if (instantBitmap == null) {
+                captureViaPixelCopy(context, view) { gpuBitmap ->
+                    image.setImageBitmap(gpuBitmap)
                 }
             }
         }

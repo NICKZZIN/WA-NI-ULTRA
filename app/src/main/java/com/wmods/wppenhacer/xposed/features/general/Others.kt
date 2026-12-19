@@ -567,6 +567,24 @@ class Others(loader: ClassLoader, preferences: SharedPreferences) : Feature(load
             return mutated
         }
 
+        fun collapseEmptySubContainers(group: ViewGroup, depth: Int = 0): Boolean {
+            if (depth > 4) return false
+            if (group.tag == "wae_filters" || group.javaClass.simpleName.contains("IGStatus")) return false
+            var mutated = false
+            for (i in 0 until group.childCount) {
+                val sub = group.getChildAt(i) ?: continue
+                if (sub !is ViewGroup) continue
+                if (containsChatRowContainer(sub)) continue
+                if (sub.tag == "wae_filters" || sub.javaClass.simpleName.contains("IGStatus")) continue
+                if (!hasAnyVisibleLeafContent(sub)) {
+                    if (collapseHeaderTreeToZero(sub)) mutated = true
+                } else {
+                    if (collapseEmptySubContainers(sub, depth + 1)) mutated = true
+                }
+            }
+            return mutated
+        }
+
         fun syncTrackedHomeHeader(headerView: View): Boolean {
             if (containsChatRowContainer(headerView)) return false
             val hasContent = hasAnyVisibleLeafContent(headerView)
@@ -582,20 +600,8 @@ class Others(loader: ClassLoader, preferences: SharedPreferences) : Feature(load
                 if (collapsedHomeHeaderNodes.containsKey(headerView) || savedHomeNodeBounds.containsKey(headerView)) {
                     if (restoreHeaderTree(headerView)) changed = true
                 }
-                if (!filterSeen && swipeRevealContainerId > 0) {
-                    val swipeBox = if (headerView.id == swipeRevealContainerId) {
-                        headerView as? ViewGroup
-                    } else {
-                        (headerView as? ViewGroup)?.findViewById(swipeRevealContainerId)
-                    }
-                    if (swipeBox != null) {
-                        for (i in 0 until swipeBox.childCount) {
-                            val sub = swipeBox.getChildAt(i) ?: continue
-                            if (sub is ViewGroup && !hasAnyVisibleLeafContent(sub)) {
-                                if (collapseHeaderTreeToZero(sub)) changed = true
-                            }
-                        }
-                    }
+                if (headerView is ViewGroup) {
+                    if (collapseEmptySubContainers(headerView)) changed = true
                 }
                 return changed
             }
@@ -788,12 +794,35 @@ class Others(loader: ClassLoader, preferences: SharedPreferences) : Feature(load
                 (filterStubId > 0 && id == filterStubId)
         }
 
+        fun isFilterOnlySubtree(v: View): Boolean {
+            if (isFilterElement(v)) return true
+            if (v.visibility != View.VISIBLE) return true
+            if (v !is ViewGroup) return false
+            if (v.tag == "wae_filters" || v.javaClass.simpleName.contains("IGStatus")) return false
+            var sawFilter = false
+            for (i in 0 until v.childCount) {
+                val c = v.getChildAt(i) ?: continue
+                if (isFilterElement(c)) {
+                    sawFilter = true
+                    continue
+                }
+                if (c.visibility == View.VISIBLE) {
+                    if (c is ViewGroup && isFilterOnlySubtree(c)) {
+                        sawFilter = true
+                    } else {
+                        return false
+                    }
+                }
+            }
+            return sawFilter
+        }
+
         fun syncSwipeHeaderGroup(headerGroup: ViewGroup) {
             if (headerGroup.findViewWithTag<View>("wae_filters") != null) return
             var hasVisibleNonFilterChild = false
             for (i in 0 until headerGroup.childCount) {
                 val child = headerGroup.getChildAt(i) ?: continue
-                if (isFilterElement(child)) {
+                if (isFilterElement(child) || (child is ViewGroup && isFilterOnlySubtree(child))) {
                     if (child.visibility != View.GONE || child.layoutParams?.height != 0) {
                         child.collapseAndHide()
                     }
@@ -858,7 +887,22 @@ class Others(loader: ClassLoader, preferences: SharedPreferences) : Feature(load
                     inner.collapseAndHide()
                 }
             }
-            findEnclosingSwipeHeader(filterView)?.let { header ->
+            val enclosingHeader = findEnclosingSwipeHeader(filterView)
+            // Collapse any empty intermediate wrapper ViewGroups between filterView and swipeHeader
+            var ancestor = filterView.parent as? ViewGroup
+            var hops = 0
+            while (ancestor != null && ancestor !== enclosingHeader && hops < 3) {
+                if (ancestor is AbsListView || ancestor.javaClass.name.contains("RecyclerView")) break
+                if (isFilterOnlySubtree(ancestor)) {
+                    hiddenHomeFilterViews[ancestor] = true
+                    ancestor.collapseAndHide()
+                } else {
+                    break
+                }
+                ancestor = ancestor.parent as? ViewGroup
+                hops++
+            }
+            enclosingHeader?.let { header ->
                 syncSwipeHeaderGroup(header)
             }
         }

@@ -2,7 +2,9 @@
 
 [ANIMATED STICKER PREVIEW FIX, FULL STICKERS/AUDIO BACKUP & IN-APP ROOT UPDATER]
 * Fixed animated & sound sticker preview appearing blank inside the "Enviar figurinha" confirmation dialog (`Stickers.kt`):
-  - Now safely clones supported drawables or captures a guaranteed visible snapshot from `stickerView` (`96dp FIT_CENTER`) so static, animated video, sound, and Lottie stickers always render cleanly
+  - Now extracts active-frame Bitmaps and captures real GPU-rendered pixels via `PixelCopy` before the dialog opens so animated WebP, video, sound, and Lottie stickers always render cleanly
+* Fixed empty vertical gap between "Conversas trancadas" and "Arquivadas" on the home screen (`Others.kt`):
+  - Recursively collapses empty filter/search wrapper sub-containers inside home list headers even when Locked Chats is visible above them
 * Fixed "Restaurar figurinhas" (`StickerRestore.kt`) and added complete Sticker & Sound-Sticker Backup/Restore (`.zip`) in App Settings (`AboutActivity`):
   - Replaced hardcoded `starred_stickers` column inserts with dynamic `PRAGMA table_info(starred_stickers)` column matching (fixing failures on WhatsApp 2.26.47/48) and fixed multi-line `base64` header parsing
   - Added full `.zip` backup & restore via Root covering all `.webp`/`.was` stickers, all sound-sticker `.opus` audio files (`files/Stickers/sounds/`), and `stickers.db` (`starred_stickers`), restoring exact WhatsApp UID:GID ownership and permissions
